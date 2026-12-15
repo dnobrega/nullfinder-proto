@@ -60,7 +60,7 @@ Or clone the repository:
 ```bash
 git clone https://github.com/dnobrega/nullfinder-proto.git
 cd nullfinder-proto
-pip install -e .
+pip install -e ".[test]"
 ```
 
 Requires Python ≥ 3.10, NumPy, SciPy and Numba. The first call compiles the

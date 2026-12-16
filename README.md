@@ -8,8 +8,8 @@ Newton method, and everything reported about them (Jacobian, eigenvalues,
 null type, spine and fan, currents) comes from the same local representation,
 so the results are mutually consistent.
 
-**Author:** Daniel Nóbrega-Siverio (Université Paris-Saclay, CEA, AIM; Rosseland
-Centre for Solar Physics, University of Oslo).
+**Author:** 
+- Daniel Nóbrega-Siverio (Université Paris-Saclay, CEA, AIM; Rosseland Centre for Solar Physics, University of Oslo).
 
 **Contributors:**
 

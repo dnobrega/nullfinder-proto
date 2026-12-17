@@ -130,6 +130,15 @@ computed from second-order finite differences at the nodes around it
 (`jacobian_fd`, `null_type_fd`, `current_ratio_fd`), and `type_stable` tells
 whether both give the same type and charge.
 
+To keep only the nulls whose type can be trusted:
+
+```python
+import numpy as np
+
+separated = np.isin(res["resolution_name"], ["resolved", "isolated"])
+reliable = res["type_stable"] & separated
+```
+
 ## Diagnostics and how to read them
 
 | Key | Meaning |
@@ -139,7 +148,7 @@ whether both give the same type and charge.
 | `is_verified` | Every root of the cell of this null is accounted for. False in cells counted in `n_cells_uncertified` or `n_cells_root_overflow`, and everywhere with `certify_depth=0`. |
 | `nearest_opposite_distance_cells` | Distance to the nearest opposite-charge null in fractional index space (`cell + q`), i.e. in grid cells along each axis, also on stretched or anisotropic grids. |
 | `resolution_name` | `resolved` (≥ 1 cell), `marginal` (0.5–1), `unresolved` (< 0.5), `isolated` (no opposite charge present), `degenerate` (charge 0). Thresholds are parameters. |
-| `type_stable` | Only with `jacobian_check=True`. The trilinear and the finite-difference Jacobians give the same known type and charge. Where False, the grid does not determine the type. In a smooth, resolved field `null_type_fd` is the more accurate one. |
+| `type_stable` | Only with `jacobian_check=True`. The trilinear and the finite-difference Jacobians give the same known type and charge. Where False, the grid does not determine the type. In a smooth, resolved field `null_type_fd` is the more accurate one. Read it together with `resolution_name`: for `unresolved` nulls the type is not reliable even where `type_stable` is True, because both Jacobians vary within the cell. |
 | `current_ratio` | ‖curl B‖ / ‖J‖_F, from 0 to √2. The trilinear interpolant adds a spurious current of first order in the grid spacing, so `is_potential` (`current_tol = 1e-8`) is False for practically any sampled field; with `jacobian_check=True`, the difference from `current_ratio_fd` estimates that error. |
 | `div_residual` | ‖tr J‖ / ‖J‖_F. The trilinear interpolant is not pointwise solenoidal even for discretely solenoidal data; values of a few × 1e-2 are normal for turbulence-like fields. `div_warning` uses `div_tol_rel = 0.1`. |
 | `current_spine_angle_deg` | Angle between `curl B` and the spine axis: 0° for a pure spine current (spiral nulls), 90° for a pure fan current. |

@@ -36,7 +36,8 @@ if __name__ == "__main__":
     x = y = z = np.arange(n, dtype=float)
 
     # The field is periodic in all three directions: pad to scan the seam cells.
-    res = find_magnetic_nulls(*pad_periodic(bx, by, bz, x, y, z, axes=(0, 1, 2)))
+    padded = pad_periodic(bx, by, bz, x, y, z, axes=(0, 1, 2))
+    res = find_magnetic_nulls(*padded, periodic_axes=(0, 1, 2), jacobian_check=True)
 
     print()
     rep = topology_report(res, expected_charge=0)  # closed domain -> total charge 0

@@ -114,8 +114,21 @@ seam cells of a periodic axis are skipped. Use `pad_periodic` first:
 ```python
 from nullfinder_proto import pad_periodic
 
-res = find_magnetic_nulls(*pad_periodic(bx, by, bz, x, y, z, axes=(0, 1)))
+padded = pad_periodic(bx, by, bz, x, y, z, axes=(0, 1))
+res = find_magnetic_nulls(*padded, periodic_axes=(0, 1))
 ```
+
+With `periodic_axes`, a null on the seam plane is listed once and the distances
+between nulls are to the nearest periodic image. Omit `pad_periodic` if the last
+node layer of those axes already repeats the first one.
+
+**Type reliability (optional).** The derivatives of the trilinear interpolant
+have a first-order error, which can turn a radial null into a spiral one or add
+a spurious current, even when the nulls are well separated. With
+`find_magnetic_nulls(..., jacobian_check=True)` the Jacobian of each null is also
+computed from second-order finite differences at the nodes around it
+(`jacobian_fd`, `null_type_fd`, `current_ratio_fd`), and `type_stable` tells
+whether both give the same type and charge.
 
 ## Diagnostics and how to read them
 
@@ -126,6 +139,8 @@ res = find_magnetic_nulls(*pad_periodic(bx, by, bz, x, y, z, axes=(0, 1)))
 | `is_verified` | Every root of the cell of this null is accounted for. False in cells counted in `n_cells_uncertified` or `n_cells_root_overflow`, and everywhere with `certify_depth=0`. |
 | `nearest_opposite_distance_cells` | Distance to the nearest opposite-charge null in fractional index space (`cell + q`), i.e. in grid cells along each axis, also on stretched or anisotropic grids. |
 | `resolution_name` | `resolved` (≥ 1 cell), `marginal` (0.5–1), `unresolved` (< 0.5), `isolated` (no opposite charge present), `degenerate` (charge 0). Thresholds are parameters. |
+| `type_stable` | Only with `jacobian_check=True`. The trilinear and the finite-difference Jacobians give the same known type and charge. Where False, the grid does not determine the type. In a smooth, resolved field `null_type_fd` is the more accurate one. |
+| `current_ratio` | ‖curl B‖ / ‖J‖_F, from 0 to √2. The trilinear interpolant adds a spurious current of first order in the grid spacing, so `is_potential` (`current_tol = 1e-8`) is False for practically any sampled field; with `jacobian_check=True`, the difference from `current_ratio_fd` estimates that error. |
 | `div_residual` | ‖tr J‖ / ‖J‖_F. The trilinear interpolant is not pointwise solenoidal even for discretely solenoidal data; values of a few × 1e-2 are normal for turbulence-like fields. `div_warning` uses `div_tol_rel = 0.1`. |
 | `current_spine_angle_deg` | Angle between `curl B` and the spine axis: 0° for a pure spine current (spiral nulls), 90° for a pure fan current. |
 | `total_charge` | Sum of detected null charges. For a fully periodic domain with all isolated nulls accounted for, the net charge is expected to be zero. In an open volume, the total charge need not vanish: when B is nonzero on the boundary, it equals the degree of the field-direction map on that boundary. |
@@ -194,11 +209,15 @@ reported null positions 10 and 12 are reproduced using `Y₂ = 0.117`;
 the benchmark uses the latter value. With one-to-one matching tolerance
 `MATCH_TOL_CELLS = 0.5`, our finder gives:
 
-| N³ | Found | Matched (of 14) | Mean error | Max error | Types correct |
-|---:|---:|---:|---:|---:|---:|
-| 20³ | 12 | 11 | 3.07×10⁻² | 1.21×10⁻¹ | 8 |
-| 80³ | 14 | 14 | 4.35×10⁻³ | 1.18×10⁻² | 14 |
-| 512³ | 14 | 14 | 1.06×10⁻⁴ | 3.29×10⁻⁴ | 14 |
+| N³ | Found | Matched (of 14) | Mean error | Max error | Types correct | Types correct (`null_type_fd`) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 20³ | 12 | 11 | 3.07×10⁻² | 1.21×10⁻¹ | 8 | 9 |
+| 64³ | 14 | 14 | 5.79×10⁻³ | 1.77×10⁻² | 11 | 14 |
+| 80³ | 14 | 14 | 4.35×10⁻³ | 1.18×10⁻² | 14 | 14 |
+| 512³ | 14 | 14 | 1.06×10⁻⁴ | 3.29×10⁻⁴ | 14 | 14 |
+
+The trilinear types depend on where each null falls inside its cell, so they do
+not improve monotonically with resolution.
 
 These values are the same with and without the verification step, and no
 cell is left unverified at any resolution. The exact nulls not recovered at

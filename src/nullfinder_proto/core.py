@@ -1564,6 +1564,60 @@ def _jacobian_conditioning(jac, cell, x, y, z):
     return rcond, inv_norm
 
 
+def _periodic_tree(points, period, subset=slice(None)):
+    """cKDTree of ``points`` with the minimum-image metric on periodic axes.
+
+    ``period`` has one entry per axis, 0 for a non-periodic one; coordinates
+    along periodic axes must start at 0.  Returns the tree, built from
+    ``points[subset]``, and all points as it needs them for queries.
+    """
+    if not np.any(period):
+        return cKDTree(points[subset]), points
+    wrapped = points.copy()
+    for ax in np.flatnonzero(period):
+        wrapped[:, ax] %= period[ax]
+        wrapped[wrapped[:, ax] >= period[ax], ax] = 0.0  # rounding of x % L
+    return cKDTree(wrapped[subset], boxsize=period), wrapped
+
+
+def _minimum_image(delta, period):
+    """Separation vectors ``delta`` (N, 3) to the nearest periodic image."""
+    if not np.any(period):
+        return delta
+    delta = delta.copy()
+    for ax in np.flatnonzero(period):
+        delta[:, ax] -= period[ax] * np.round(delta[:, ax] / period[ax])
+    return delta
+
+
+def _parse_periodic_axes(periodic_axes, comps, coords):
+    """Validate ``periodic_axes``; return axes, period lengths and cell counts.
+
+    The last node layer of a periodic axis must repeat the first one.  Only a
+    sparse sample of the two layers is compared, so the check costs nothing.
+    """
+    axes = tuple(sorted({int(a) for a in periodic_axes}))
+    if any(a not in (0, 1, 2) for a in axes):
+        raise ValueError("periodic_axes must contain only 0, 1 or 2.")
+    length = np.zeros(3)
+    cells = np.zeros(3, dtype=int)
+    sample = tuple(slice(None, None, max(1, n // 16)) for n in comps[0].shape)
+    scale = max(np.max(np.abs(a[sample])) for a in comps) if axes else 0.0
+    for ax in axes:
+        for a in comps:
+            layers = np.moveaxis(a, ax, 0)
+            sel = tuple(v for i, v in enumerate(sample) if i != ax)
+            diff = layers[0][sel].astype(float) - layers[-1][sel]
+            if np.any(np.abs(diff) > 1.0e-3 * scale):
+                raise ValueError(
+                    f"periodic_axes: the last node layer of axis {ax} does not "
+                    "repeat the first one; use pad_periodic first."
+                )
+        length[ax] = abs(coords[ax][-1] - coords[ax][0])
+        cells[ax] = coords[ax].size - 1
+    return axes, length, cells
+
+
 # Two roots are the same null if they are closer than the larger of these two:
 # a floor for roots clamped to the cell, and a multiple of the position error
 # estimated from their residuals (both in cell units).
@@ -1572,7 +1626,20 @@ SAME_ROOT_ERROR_FACTOR = 4.0
 
 
 def _remove_duplicate_nulls(
-    pos, cell, q, bnorm, charge, rcond, inv_norm, x, y, z, tol_abs, tol_factor
+    pos,
+    cell,
+    q,
+    bnorm,
+    charge,
+    rcond,
+    inv_norm,
+    x,
+    y,
+    z,
+    tol_abs,
+    tol_factor,
+    period,
+    period_cells,
 ):
     """Indices of the nulls to keep after merging repeated roots.
 
@@ -1583,6 +1650,7 @@ def _remove_duplicate_nulls(
     roots are never merged.  In each connected component the root with the
     smallest residual is kept; among equal residuals, the one with the best
     conditioned Jacobian, so that the choice does not depend on axis direction.
+    Distances are to the nearest image along axes with a nonzero ``period``.
     """
     n = len(pos)
     everything = np.arange(n)
@@ -1597,16 +1665,22 @@ def _remove_duplicate_nulls(
     if not np.isfinite(search_radius) or search_radius <= 0.0:
         return everything
 
-    pairs = cKDTree(pos).query_pairs(search_radius, output_type="ndarray")
+    if np.any(period):
+        tree, _ = _periodic_tree(np.abs(pos - np.array([x[0], y[0], z[0]])), period)
+    else:
+        tree = cKDTree(pos)
+    pairs = tree.query_pairs(search_radius, output_type="ndarray")
     if len(pairs) == 0:
         return everything
 
     a, b = pairs[:, 0], pairs[:, 1]
-    d = np.linalg.norm(pos[a] - pos[b], axis=1)
+    d = np.linalg.norm(_minimum_image(pos[a] - pos[b], period), axis=1)
     link = charge[a] == charge[b]
     if tol_abs is None:
         link &= d <= float(tol_factor) * np.minimum(hlocal[a], hlocal[b])
-        d_cells = np.linalg.norm((cell[a] + q[a]) - (cell[b] + q[b]), axis=1)
+        d_cells = np.linalg.norm(
+            _minimum_image((cell[a] + q[a]) - (cell[b] + q[b]), period_cells), axis=1
+        )
         with np.errstate(invalid="ignore"):
             err = np.where(bnorm > 0.0, bnorm * inv_norm, 0.0)
         err[rcond == 0.0] = np.inf
@@ -2016,19 +2090,116 @@ def _classify_nulls(
     return out
 
 
+@njit(cache=NUMBA_CACHE, fastmath=FASTMATH)
+def _derivative_weights(c, i, q, periodic, idx, w):
+    """Nodes ``idx`` and weights ``w`` of d/dc at ``c[i] + q * (c[i+1] - c[i])``.
+
+    Linear interpolation of the second-order differences at nodes i and i + 1:
+    central ones, or one-sided ones at the ends of a non-periodic axis.
+    """
+    n = c.size
+    length = c[n - 1] - c[0]
+    for m in range(4):
+        idx[m] = i - 1 + m
+        w[m] = 0.0
+    if n == 2 and not periodic:
+        idx[0], idx[3] = 0, 1
+        w[1], w[2] = -1.0 / length, 1.0 / length
+        return
+    h = c[i + 1] - c[i]
+    has_left, has_right = i > 0, i + 2 < n
+    if has_left:
+        hl = c[i] - c[i - 1]
+    else:
+        idx[0] = n - 2 if periodic else 0
+        hl = c[n - 1] - c[n - 2]
+    if has_right:
+        hr = c[i + 2] - c[i + 1]
+    else:
+        idx[3] = 1 if periodic else n - 1
+        hr = c[1] - c[0]
+
+    s = 1.0 - q
+    if has_left or periodic:
+        w[0] -= s * h / (hl * (hl + h))
+        w[1] += s * (h - hl) / (hl * h)
+        w[2] += s * hl / (h * (hl + h))
+    else:
+        w[1] -= s * (2.0 * h + hr) / (h * (h + hr))
+        w[2] += s * (h + hr) / (h * hr)
+        w[3] -= s * h / (hr * (h + hr))
+    if has_right or periodic:
+        w[1] -= q * hr / (h * (h + hr))
+        w[2] += q * (hr - h) / (h * hr)
+        w[3] += q * h / (hr * (h + hr))
+    else:
+        w[2] += q * (2.0 * h + hl) / (h * (h + hl))
+        w[1] -= q * (h + hl) / (h * hl)
+        w[0] += q * h / (hl * (h + hl))
+
+
+@njit(parallel=True, cache=NUMBA_CACHE, fastmath=FASTMATH)
+def _finite_difference_jacobian(bx, by, bz, x, y, z, cell, q, periodic):
+    """J = dB_i/dx_j at each null from finite differences at the nodes.
+
+    Differences at the eight vertices of the cell, interpolated trilinearly to
+    the null.  The error is of second order in the grid spacing, against first
+    order for the derivatives of the trilinear interpolant.
+    """
+    n = cell.shape[0]
+    jac = np.empty((n, 3, 3), dtype=WORK_DTYPE)
+    for m in prange(n):
+        idx = np.empty((3, 4), dtype=np.int64)
+        w = np.empty((3, 4), dtype=WORK_DTYPE)
+        _derivative_weights(x, cell[m, 0], q[m, 0], periodic[0], idx[0], w[0])
+        _derivative_weights(y, cell[m, 1], q[m, 1], periodic[1], idx[1], w[1])
+        _derivative_weights(z, cell[m, 2], q[m, 2], periodic[2], idx[2], w[2])
+        for ax in range(3):
+            s0, s1, s2 = 0.0, 0.0, 0.0
+            o1, o2 = (ax + 1) % 3, (ax + 2) % 3
+            for a in range(4):
+                for b in range(2):
+                    for c in range(2):
+                        wt = w[ax, a]
+                        wt *= q[m, o1] if b else 1.0 - q[m, o1]
+                        wt *= q[m, o2] if c else 1.0 - q[m, o2]
+                        if wt == 0.0:
+                            continue
+                        nb, nc = cell[m, o1] + b, cell[m, o2] + c
+                        if ax == 0:
+                            i, j, k = idx[0, a], nb, nc
+                        elif ax == 1:
+                            i, j, k = nc, idx[1, a], nb
+                        else:
+                            i, j, k = nb, nc, idx[2, a]
+                        s0 += wt * bx[i, j, k]
+                        s1 += wt * by[i, j, k]
+                        s2 += wt * bz[i, j, k]
+            jac[m, 0, ax], jac[m, 1, ax], jac[m, 2, ax] = s0, s1, s2
+    return jac
+
+
 # ============================================================
 # 9. Opposite-charge resolution diagnostics
 # ============================================================
 
 
 def _add_resolution_diagnostics(
-    res, x, y, z, resolved_threshold=1.0, marginal_threshold=0.5
+    res,
+    x,
+    y,
+    z,
+    resolved_threshold=1.0,
+    marginal_threshold=0.5,
+    period=(0.0, 0.0, 0.0),
+    period_cells=(0, 0, 0),
 ):
     """Nearest opposite-charge null of each null, with distances in grid cells.
 
     Distances are measured in fractional index space, ``cell + q``, so a
     separation of 1.0 means one grid cell regardless of how anisotropic or
-    stretched the grid is.  Physical distances are reported as well.
+    stretched the grid is.  Physical distances are reported as well.  Both are
+    distances to the nearest image along axes with a nonzero period.
 
     Flags (per null and per pair):
       resolved   : d_cells >= resolved_threshold
@@ -2050,12 +2221,15 @@ def _add_resolution_diagnostics(
         src = np.where(charge == c)[0]
         tgt = np.where(charge == -c)[0]
         if src.size and tgt.size:
-            d, m = cKDTree(frac[tgt]).query(frac[src], k=1)
+            tree, wrapped = _periodic_tree(frac, period_cells, tgt)
+            d, m = tree.query(wrapped[src], k=1)
             nearest[src] = tgt[m]
             d_cells[src] = d
     has = nearest >= 0
     d_phys = np.full(N, np.inf)
-    d_phys[has] = np.linalg.norm(pos[has] - pos[nearest[has]], axis=1)
+    d_phys[has] = np.linalg.norm(
+        _minimum_image(pos[has] - pos[nearest[has]], period), axis=1
+    )
 
     def flags_for(d):
         return np.where(
@@ -2076,12 +2250,14 @@ def _add_resolution_diagnostics(
         pr = np.empty((0, 2), dtype=INDEX_DTYPE)
     pr = pr.astype(INDEX_DTYPE)
     pd_cells = (
-        np.linalg.norm(frac[pr[:, 0]] - frac[pr[:, 1]], axis=1)
+        np.linalg.norm(
+            _minimum_image(frac[pr[:, 0]] - frac[pr[:, 1]], period_cells), axis=1
+        )
         if len(pr)
         else np.empty(0)
     )
     pd_phys = (
-        np.linalg.norm(pos[pr[:, 0]] - pos[pr[:, 1]], axis=1)
+        np.linalg.norm(_minimum_image(pos[pr[:, 0]] - pos[pr[:, 1]], period), axis=1)
         if len(pr)
         else np.empty(0)
     )
@@ -2165,7 +2341,7 @@ def _count_values(arr):
     return {int(v): int(c) for v, c in zip(vals, counts, strict=True)}
 
 
-def _cells_touching_face_nulls(cells, null_cell, q):
+def _cells_touching_face_nulls(cells, null_cell, q, period_cells=(0, 0, 0)):
     """True for each row of ``cells`` with a null of the list on its surface.
 
     The null may be listed under a neighbour that shares the face, edge or node.
@@ -2179,6 +2355,8 @@ def _cells_touching_face_nulls(cells, null_cell, q):
     touched = np.concatenate(
         [base + step * np.array(m) for m in np.ndindex(2, 2, 2)], axis=0
     )
+    for ax in np.flatnonzero(period_cells):
+        touched[:, ax] %= period_cells[ax]
     touched = np.unique(touched, axis=0)
     both, inverse = np.unique(
         np.concatenate([touched, cells]), axis=0, return_inverse=True
@@ -2263,7 +2441,8 @@ def topology_report(
     valid = (p_cell != POINCARE_DEGENERATE) & (p_cell != POINCARE_NOT_COMPUTED)
     if n:
         valid[inv[sign_detJ == 0]] = False
-        valid &= ~_cells_touching_face_nulls(cells, res["cell"], res["q"])
+        period_cells = res.get("settings", {}).get("period_cells", (0, 0, 0))
+        valid &= ~_cells_touching_face_nulls(cells, res["cell"], res["q"], period_cells)
     n_valid = int(np.count_nonzero(valid))
     agree = p_cell[valid] == q_cell[valid]
 
@@ -2289,6 +2468,8 @@ def topology_report(
             for k, v in _count_values(res.get("null_type", [])).items()
         },
     }
+    if "type_stable" in res:
+        out["n_type_unstable"] = int(np.count_nonzero(~res["type_stable"]))
     if poincare_computed:
         out["poincare_agreement"] = float(np.mean(agree)) if n_valid else np.nan
 
@@ -2329,6 +2510,11 @@ def topology_report(
         print(f"  sign(detJ) counts: {out['sign_detJ_counts']}")
         print(f"  total charge:      {out['sum_sign_detJ']}")
         print(f"  null types:        {out['null_type_counts']}")
+        if "n_type_unstable" in out:
+            print(
+                f"  type not stable:   {out['n_type_unstable']} of {n} "
+                "(differs with the finite-difference Jacobian)"
+            )
         if poincare_computed:
             print(f"  Poincare counts:   {out['poincare_counts']} (per cell)")
             print(f"  Poincare sum:      {out['sum_poincare_regular']}")
@@ -2431,8 +2617,10 @@ def pad_periodic(bx, by, bz, x, y, z, axes=(0, 1), periods=None):
     -----
     Nulls found in seam cells have coordinates between ``c[-1]`` and
     ``c[0] + L``, i.e. a valid periodic image.  Wrap them with
-    ``(pos - c[0]) % L + c[0]`` if needed.  A null lying exactly on the node
-    plane ``c[0]`` could be reported twice (at ``c[0]`` and ``c[0] + L``).
+    ``(pos - c[0]) % L + c[0]`` if needed.  Pass ``periodic_axes=axes`` to
+    :func:`find_magnetic_nulls` too.  Otherwise a null on the node plane
+    ``c[0]`` is reported twice (at ``c[0]`` and ``c[0] + L``), and distances
+    between nulls ignore the periodicity.
     """
     comps = [np.asarray(bx), np.asarray(by), np.asarray(bz)]
     coords = [
@@ -2441,8 +2629,9 @@ def pad_periodic(bx, by, bz, x, y, z, axes=(0, 1), periods=None):
         np.asarray(z, dtype=float),
     ]
     periods = dict(periods or {})
-    f_order = not _is_c_layout(comps[0])
-    for ax in sorted({int(a) for a in axes}):
+    order = "C" if _is_c_layout(comps[0]) else "F"
+    axes = sorted({int(a) for a in axes})
+    for ax in axes:
         if ax not in (0, 1, 2):
             raise ValueError("axes must contain only 0, 1 or 2.")
         c = coords[ax]
@@ -2457,10 +2646,18 @@ def pad_periodic(bx, by, bz, x, y, z, axes=(0, 1), periods=None):
                 )
             L = c.size * step
         coords[ax] = np.append(c, c[0] + L)
-        comps = [np.concatenate([a, a.take([0], axis=ax)], axis=ax) for a in comps]
-    if f_order:
-        comps = [np.asfortranarray(a) for a in comps]
-    return comps[0], comps[1], comps[2], coords[0], coords[1], coords[2]
+
+    def pad(a):
+        # One allocation and one copy, in the memory order of the input.
+        shape = [n + (ax in axes) for ax, n in enumerate(a.shape)]
+        out = np.empty(shape, dtype=a.dtype, order=order)
+        out[tuple(slice(n) for n in a.shape)] = a
+        for ax in axes:
+            layers = np.moveaxis(out, ax, 0)
+            layers[-1] = layers[0]
+        return out
+
+    return *(pad(a) for a in comps), *coords
 
 
 # ============================================================
@@ -2496,6 +2693,8 @@ def find_magnetic_nulls(
     div_tol_rel=0.1,
     classify_traceless=False,
     singular_tol=1.0e-6,
+    jacobian_check=False,
+    periodic_axes=(),
     field_dtype=None,
     max_roots_per_cell=8,
     root_duplicate_q_tol=1.0e-6,
@@ -2595,6 +2794,15 @@ def find_magnetic_nulls(
         float32 data appear, because of rounding, as isolated nulls with ratios
         near 1e-8, whose charge and type mean nothing; the smallest ratio among
         3e5 nulls of a random field was 5e-4.
+    jacobian_check : bool
+        Also compute the Jacobian of each null from finite differences at the
+        nodes around it, and compare the null types (see Returns).  Off by
+        default.  It costs a few reads per null, not a pass over the data.
+    periodic_axes : iterable of int
+        Axes (0 = x, 1 = y, 2 = z) whose last node layer is the periodic image
+        of the first one, as returned by :func:`pad_periodic`.  A null on that
+        layer is then listed once, and distances between nulls are to the
+        nearest image.  Default: none.
     field_dtype : numpy dtype or None
         Force the working field dtype.  None keeps the common input dtype
         (float32 stays float32).  Newton always works in float64.
@@ -2627,8 +2835,8 @@ def find_magnetic_nulls(
     -------
     dict
         Per-null arrays have length N (unique nulls).  The key set depends
-        only on ``add_resolution_diagnostics``, never on whether candidates or
-        nulls were found.
+        only on ``add_resolution_diagnostics`` and ``jacobian_check``, never on
+        whether candidates or nulls were found.
 
         Location
             ``pos`` (N, 3) float: null positions (x, y, z).
@@ -2671,6 +2879,18 @@ def find_magnetic_nulls(
             ``spine_vec``, ``fan_normal`` (N, 3): unit axes (arbitrary sign),
             NaN when unclassified.  ``fan_normal`` is the left eigenvector of
             the spine eigenvalue.
+
+        Second Jacobian (only if ``jacobian_check``)
+            ``jacobian_fd`` (N, 3, 3): J from second-order finite differences
+            at the nodes, interpolated to ``pos``.  The derivatives of the
+            trilinear interpolant (``jacobian``) have a first-order error, so in
+            a resolved smooth field ``jacobian_fd`` is the more accurate one.
+            ``null_type_fd``, ``current_ratio_fd``: as ``null_type`` and
+            ``current_ratio``, from ``jacobian_fd``.  The difference between
+            the two current ratios estimates the error of ``current_ratio``.
+            ``type_stable`` (N,) bool: both Jacobians give the same known type
+            and the same charge.  Where False, the grid does not determine the
+            type.
 
         Current and divergence (raw J; curl B, not divided by mu0)
             ``div_residual`` = |tr J| / ||J||_F; ``div_warning`` =
@@ -2726,7 +2946,8 @@ def find_magnetic_nulls(
       not located: Newton cannot converge to a non-isolated root.  Isolated
       points of them can still be returned, when a start falls on the line or
       rounding makes the root isolated; they are flagged in ``is_singular``.
-    * Periodic seam cells are not scanned; use :func:`pad_periodic`.
+    * Periodic seam cells are not scanned; use :func:`pad_periodic` together
+      with ``periodic_axes``.
     * Field values are not validated, so that the routine never pays for an
       extra pass over the data.  Candidate cells with a NaN or infinite
       vertex are skipped before Newton, so non-finite values never produce a
@@ -2738,6 +2959,9 @@ def find_magnetic_nulls(
     remove_duplicates = _parse_bool(remove_duplicates, "remove_duplicates")
     classify = _parse_bool(classify, "classify")
     classify_traceless = _parse_bool(classify_traceless, "classify_traceless")
+    jacobian_check = _parse_bool(jacobian_check, "jacobian_check")
+    if jacobian_check and not classify:
+        raise ValueError("jacobian_check compares null types: it needs classify=True.")
     add_resolution_diagnostics = _parse_bool(
         add_resolution_diagnostics, "add_resolution_diagnostics"
     )
@@ -2798,6 +3022,9 @@ def find_magnetic_nulls(
             f"Coordinate sizes must match bx.shape={bx.shape}: "
             f"x.size={x.size}, y.size={y.size}, z.size={z.size}."
         )
+    periodic_axes, period, period_cells = _parse_periodic_axes(
+        periodic_axes, (bx, by, bz), (x, y, z)
+    )
     t_prep = time.perf_counter() - t_start
 
     # --- candidates and exclusion ------------------------------------------
@@ -2879,6 +3106,8 @@ def find_magnetic_nulls(
             z,
             duplicate_tol,
             float(duplicate_tol_factor),
+            period,
+            period_cells,
         )
         if len(keep) < len(pos):
             pos, cell, q, bnorm, jac = (v[keep] for v in (pos, cell, q, bnorm, jac))
@@ -2908,6 +3137,24 @@ def find_magnetic_nulls(
         classify_traceless=classify_traceless,
         only_divergence=not classify,
     )
+    if jacobian_check:
+        jac_fd = _finite_difference_jacobian(
+            bx, by, bz, x, y, z, np.ascontiguousarray(cell), q, period > 0.0
+        )
+        fd = _classify_nulls(
+            jac_fd,
+            current_tol=current_tol,
+            div_tol_rel=div_tol_rel,
+            classify_traceless=classify_traceless,
+        )
+        charge_fd = np.sign(_det3_batch(jac_fd))
+        stable = (fd["null_type"] == cdict["null_type"]) & (charge_fd == null_charge)
+        cdict.update(
+            jacobian_fd=jac_fd,
+            null_type_fd=fd["null_type"],
+            current_ratio_fd=fd["current_ratio"],
+            type_stable=stable & (cdict["null_type"] != NULL_TYPE_UNKNOWN),
+        )
     t_classify = time.perf_counter() - t0
 
     result = {
@@ -2948,6 +3195,8 @@ def find_magnetic_nulls(
             z,
             resolved_threshold=float(resolution_resolved_threshold),
             marginal_threshold=float(resolution_marginal_threshold),
+            period=period,
+            period_cells=period_cells,
         )
     t_resolution = time.perf_counter() - t0
 
@@ -2983,6 +3232,10 @@ def find_magnetic_nulls(
         "div_tol_rel": float(div_tol_rel),
         "classify_traceless": bool(classify_traceless),
         "singular_tol": float(singular_tol),
+        "jacobian_check": jacobian_check,
+        "periodic_axes": periodic_axes,
+        "periods": tuple(float(v) for v in period),
+        "period_cells": tuple(int(v) for v in period_cells),
         "nstarts": NEWTON_STARTS_PER_CANDIDATE,
         "max_roots_per_cell": max_roots_per_cell,
         "root_duplicate_q_tol": float(root_duplicate_q_tol),

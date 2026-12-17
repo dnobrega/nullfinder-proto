@@ -15,6 +15,11 @@
   about one null in 3×10⁴ in white noise (close pairs in one Newton basin,
   and seeds dropped by the `max_seed_starts` cap); none are missed now.
 
+- `periodic_axes`: a null on the seam plane of a padded periodic axis is
+  listed once, and distances between nulls are to the nearest image.
+- `jacobian_check` (off by default): a second Jacobian of each null from
+  second-order finite differences at the nodes (`jacobian_fd`,
+  `null_type_fd`, `current_ratio_fd`) and `type_stable`.
 - `is_singular` (per null), `n_singular` and the parameter `singular_tol`
   (default 1e-6).  They flag nulls whose Jacobian is nearly singular, so that
   charge and type are not reliable; the flag changes nothing else.
@@ -52,6 +57,8 @@
 - `current_ratio` is NaN, not 0, when the Jacobian is exactly zero.
 
 ### Changed
+- `pad_periodic` makes a single copy in the memory order of the input (about
+  20 times faster for Fortran-ordered arrays).
 - Results and run time for fields without degenerate nulls are unchanged
   (bitwise identical positions, Jacobians and types in the test fields).
 - `expected_charge` must be an integer; boolean options reject strings such

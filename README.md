@@ -30,9 +30,9 @@ so the results are mutually consistent.
   null of the trilinear interpolant is thus found, including several per
   cell and close pairs. The tests run in ordinary floating-point arithmetic,
   without directed rounding: this is a numerical verification rather than a
-  formal proof, which could only be fooled where |B| is at the level of
-  rounding error. Cells that cannot be verified at `certify_depth` are
-  counted in `n_cells_uncertified`.
+  formal proof, which could only be fooled where |B| or det J is at the
+  level of rounding error. Cells that cannot be verified are counted in
+  `n_cells_uncertified`.
 - **Scale invariant.** All tolerances are relative by default: results do not
   depend on the field or length units.
 - **Any grid orientation and memory layout.** Increasing or decreasing axes,
@@ -100,6 +100,8 @@ coordinates consistent with their locations.
 
 **Jacobian and charge.** `J[a, b] = dB_a/dx_b` of the cell interpolant.
 `null_charge = sign(det J)`: A and As nulls have charge +1, B and Bs nulls −1.
+Nulls with a numerically singular `J` (`is_singular`) have charge 0 and
+type unknown; keep the regular ones with `~res["is_singular"]`.
 For a null lying exactly on a cell face, edge or node the interpolant is only
 continuous there, so `J` is the one-sided Jacobian of the cell that was kept.
 
@@ -119,7 +121,8 @@ res = find_magnetic_nulls(*pad_periodic(bx, by, bz, x, y, z, axes=(0, 1)))
 
 | Key | Meaning |
 |---|---|
-| `poincare` | Numerical approximation to the topological degree of B/‖B‖ over the cell surface, refined adaptively. For an isolated, non-degenerate null it should agree with `null_charge` if the surface integral is adequately resolved and B does not vanish on the cell boundary. Opposite-charge pairs in a cell can cancel (net degree 0). The sentinel 99 means B = 0 at a sampled surface point. |
+| `poincare` | Numerical approximation to the topological degree of B/‖B‖ over the cell surface, refined adaptively. For an isolated, non-degenerate null it should agree with `null_charge` if the surface integral is adequately resolved and B does not vanish on the cell boundary. Opposite-charge pairs in a cell can cancel (net degree 0). The sentinel 99 means B = 0 at a sampled surface point. The index belongs to the cell: `topology_report` counts each cell once and compares the index with the summed charge of its nulls, leaving out cells with a null on their surface or a singular null. |
+| `is_singular` | The smallest singular value of the Jacobian (per grid cell) is below about `singular_tol = 1e-6` times the largest. Typical of line and sheet nulls, which rounding in float32 data turns into apparently regular nulls. |
 | `nearest_opposite_distance_cells` | Distance to the nearest opposite-charge null in fractional index space (`cell + q`), i.e. in grid cells along each axis, also on stretched or anisotropic grids. |
 | `resolution_name` | `resolved` (≥ 1 cell), `marginal` (0.5–1), `unresolved` (< 0.5), `isolated` (no opposite charge present), `degenerate` (charge 0). Thresholds are parameters. |
 | `div_residual` | ‖tr J‖ / ‖J‖_F. The trilinear interpolant is not pointwise solenoidal even for discretely solenoidal data; values of a few × 1e-2 are normal for turbulence-like fields. `div_warning` uses `div_tol_rel = 0.1`. |
@@ -136,9 +139,13 @@ res = find_magnetic_nulls(*pad_periodic(bx, by, bz, x, y, z, axes=(0, 1)))
   about 0.005 cells) may not be verified at the default `certify_depth=12`;
   such nulls are usually still found, and the cells are counted in
   `n_cells_uncertified`.  A larger `certify_depth` verifies closer pairs at
-  little cost, except near line or sheet nulls (e.g. 2.5D fields), where the
-  work per cell grows as `2**certify_depth`; `certify_depth=0` turns the
-  verification off.
+  little cost. Near line or sheet nulls (e.g. 2.5D fields or ideal current
+  sheets) the work per cell is capped, and the cells that reach the cap are
+  counted there too; `certify_depth=0` turns the verification off.
+
+- Cells with B = 0 at all eight vertices are skipped and counted in
+  `n_cells_zero_field`. The surface of such a field-free region can still
+  return nulls, most of them marked in `is_singular`.
 
 - The user is responsible for providing finite magnetic-field
   values. To avoid an additional full-volume validation pass,

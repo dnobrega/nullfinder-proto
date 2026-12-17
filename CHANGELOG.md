@@ -15,7 +15,45 @@
   about one null in 3×10⁴ in white noise (close pairs in one Newton basin,
   and seeds dropped by the `max_seed_starts` cap); none are missed now.
 
+- `is_singular` (per null), `n_singular` and the parameter `singular_tol`
+  (default 1e-6).  Nulls whose Jacobian is numerically singular get charge 0
+  and type unknown.
+- `n_cells_zero_field`: cells with B = 0 at all vertices, now skipped.
+- `topology_report` returns and prints the cells not verified, with
+  discarded roots or with B = 0, and the singular nulls; it also returns
+  `n_cells`, `n_cells_poincare_valid` and `n_cells_poincare_disagree`.
+
+### Fixed
+- **Search time in field-free cells and sheet nulls.** The verification
+  visited 8^`certify_depth` sub-boxes in a cell with B = 0 (hours per cell at
+  the default depth) and 4^`certify_depth` near a sheet null (seconds per
+  cell).  The former are skipped; the latter stop at 5000 sub-boxes and are
+  counted in `n_cells_uncertified`.  Cells of white noise need up to
+  about 2000, so ordinary fields are not affected.
+- **Line nulls.** In float32 data, rounding turned an oblique line null into
+  many nulls with charge ±1 and type A or B; they are now marked singular.
+  In float64 data the Krawczyk test could show such a cell to be empty by
+  dividing by a determinant at rounding level; it is now inconclusive there.
+- **Poincaré totals in `topology_report`.** The index of a cell was counted
+  once per null in it, so a cell with three nulls and index +1 added +3.
+  Counts, sum and agreement are now per cell, and the agreement compares the
+  index with the summed charge of the nulls, including index 0.  The
+  per-null array `poincare` is unchanged.
+- `topology_report(..., use="poincare")` gave `charge_ok=True` for an expected
+  charge of 0 when no index was usable; it now gives None unless the index
+  of every occupied cell can be compared.
+- `show_null_table=True` printed nothing without resolution diagnostics.
+- `current_ratio` is NaN, not 0, when the Jacobian is exactly zero.
+
 ### Changed
+- Results and run time for fields without degenerate nulls are unchanged
+  (bitwise identical positions, Jacobians and types in the test fields).
+- `expected_charge` must be an integer; boolean options reject strings such
+  as `"False"`; tolerances and resolution thresholds must be finite,
+  non-negative and in order.
+- `is_potential` and `fan_is_perpendicular` use `<=` instead of `<`, so that
+  `current_tol=0` accepts an exactly zero current.
+- `classify=False` skips the eigendecomposition instead of discarding it.
 - Defaults `exclusion_depth` 3 → 5 and `max_seed_starts` 64 → 0.  With
   verification the seeds are redundant, and the deeper exclusion removes
   more empty cells before Newton.  On a Bifrost snapshot with 226 nulls
@@ -29,6 +67,7 @@
   defaults: 0.852 s on 1 thread, 0.070 s on 16 (12.2×, 76% efficiency).
 
 ### Tests
+- Add `tests/test_degenerate.py` and `tests/test_topology_report.py`.
 - Add `tests/test_newton_completeness.py`, an independent check that every
   root of the trilinear interpolant is reported.  It subdivides every cell to
   1/1024 of a cell, minimises |B| from each sub-box that cannot be excluded,

@@ -107,6 +107,9 @@ NULL_TYPE_BS = 4  # spiral; fan diverging
 POINCARE_DEGENERATE = 99
 POINCARE_NOT_COMPUTED = -99
 
+# A null closer than this to a cell face (in cell units) counts as lying on it.
+FACE_Q_TOL = 1.0e-9
+
 # Opposite-charge pair resolution flags.
 RESOLUTION_RESOLVED = 0
 RESOLUTION_MARGINAL = 1
@@ -908,6 +911,10 @@ def _newton_free(bx, by, bz, i, j, k, q0, q1, q2, eps, max_iter, B, Jq):
     return False, q0, q1, q2
 
 
+# |det J| <= this * ||J||_F^3 makes the Krawczyk test inconclusive.
+KRAWCZYK_DET_TOL_REL = 1.0e-14
+
+
 @njit(cache=NUMBA_CACHE, fastmath=FASTMATH)
 def _krawczyk(bx, by, bz, i, j, k, c0, c1, c2, w0, w1, w2, B, Jq, Ainv):
     """Krawczyk test on the box of centre c and half-widths w (cell q units).
@@ -930,7 +937,22 @@ def _krawczyk(bx, by, bz, i, j, k, c0, c1, c2, w0, w1, w2, B, Jq, Ainv):
         - a01 * (a10 * a22 - a12 * a20)
         + a02 * (a10 * a21 - a11 * a20)
     )
-    if not (np.abs(det) > 0.0) or not np.isfinite(det):
+    fro2 = (
+        a00 * a00
+        + a01 * a01
+        + a02 * a02
+        + a10 * a10
+        + a11 * a11
+        + a12 * a12
+        + a20 * a20
+        + a21 * a21
+        + a22 * a22
+    )
+    # A determinant at rounding level has no reliable sign or inverse, and the
+    # test could then "prove" that a line null does not exist.
+    if not (np.abs(det) > KRAWCZYK_DET_TOL_REL * fro2 * np.sqrt(fro2)):
+        return 2
+    if not np.isfinite(det):
         return 2
     inv = 1.0 / det
     Ainv[0, 0] = (a11 * a22 - a12 * a21) * inv
@@ -1009,6 +1031,11 @@ def _krawczyk(bx, by, bz, i, j, k, c0, c1, c2, w0, w1, w2, B, Jq, Ainv):
 # so that a root on a shared face is interior to the tested box.
 CERTIFY_INFLATION = 1.0 / 16.0
 
+# Sub-boxes visited per cell before the verification gives up and counts the
+# cell as uncertified.  Smooth fields need up to a few hundred and white
+# noise up to about 2000; only line and sheet nulls reach this limit.
+CERTIFY_MAX_BOXES = 5_000
+
 
 @njit(cache=NUMBA_CACHE, fastmath=FASTMATH)
 def _certify_cell(
@@ -1052,7 +1079,11 @@ def _certify_cell(
     top = 1
     nnew = 0
     unresolved = 0
+    nboxes = 0
     while top > 0:
+        nboxes += 1
+        if nboxes > CERTIFY_MAX_BOXES:
+            return nnew, unresolved + top
         top -= 1
         q0 = stack[top, 0]
         q1 = stack[top, 1]
@@ -1206,6 +1237,7 @@ def _refine_candidates(
     cand_attempts = np.zeros(n, dtype=np.int32)
     cand_overflow = np.zeros(n, dtype=np.bool_)
     cand_unresolved = np.zeros(n, dtype=np.int32)
+    cand_zero = np.zeros(n, dtype=np.bool_)
 
     for m in prange(n):
         i = candidates[m, 0]
@@ -1217,7 +1249,13 @@ def _refine_candidates(
         # validated globally, so this check only costs 24 reads per refined cell.
         if not _cell_is_finite(bx, by, bz, i, j, k):
             continue
-        b_tol_eff = b_tol_abs + b_tol_rel * _cell_bscale(bx, by, bz, i, j, k)
+        bscale = _cell_bscale(bx, by, bz, i, j, k)
+        if bscale == 0.0:
+            # B = 0 in the whole cell: every point is a root and subdivision
+            # would never end.
+            cand_zero[m] = True
+            continue
+        b_tol_eff = b_tol_abs + b_tol_rel * bscale
 
         B = np.empty(3, dtype=WORK_DTYPE)
         Jq = np.empty((3, 3), dtype=WORK_DTYPE)
@@ -1299,7 +1337,8 @@ def _refine_candidates(
 
         if certify_depth > 0:
             Ainv = np.empty((3, 3), dtype=WORK_DTYPE)
-            new_q = np.empty((max_roots_per_cell, 3), dtype=WORK_DTYPE)
+            # One extra slot, so that a root beyond the cap is seen as overflow.
+            new_q = np.empty((max_roots_per_cell + 1, 3), dtype=WORK_DTYPE)
             nnew, cand_unresolved[m] = _certify_cell(
                 bx,
                 by,
@@ -1380,6 +1419,7 @@ def _refine_candidates(
         cand_attempts,
         cand_overflow,
         cand_unresolved,
+        cand_zero,
     )
 
 
@@ -1411,13 +1451,14 @@ def _refine_in_chunks(
     n_attempts = 0
     n_overflow = 0
     n_uncertified = 0
+    n_zero = 0
     nthreads = numba.get_num_threads()
     try:
         if not parallel:
             numba.set_num_threads(1)
         for start in range(0, n, chunk_size):
             chunk = np.ascontiguousarray(candidates[start : start + chunk_size])
-            fm, p, qq, bn, jj, nroots, attempts, over, unres = _refine_candidates(
+            fm, p, qq, bn, jj, nroots, attempts, over, unres, zero = _refine_candidates(
                 bx, by, bz, x, y, z, chunk, *kernel_args
             )
             pos.append(p[fm])
@@ -1429,6 +1470,7 @@ def _refine_in_chunks(
             n_attempts += int(attempts.sum())
             n_overflow += int(np.count_nonzero(over))
             n_uncertified += int(np.count_nonzero(unres))
+            n_zero += int(np.count_nonzero(zero))
     finally:
         numba.set_num_threads(nthreads)
 
@@ -1443,6 +1485,7 @@ def _refine_in_chunks(
             n_attempts,
             n_overflow,
             n_uncertified,
+            n_zero,
         )
     return (
         np.empty((0, 3)),
@@ -1450,6 +1493,7 @@ def _refine_in_chunks(
         np.empty((0, 3)),
         np.empty(0),
         np.empty((0, 3, 3)),
+        0,
         0,
         0,
         0,
@@ -1479,6 +1523,36 @@ def _det3_batch(jac):
     if jac.ndim != 3 or jac.shape[0] == 0:
         return np.empty(0, dtype=float)
     return np.linalg.det(jac)
+
+
+@njit(cache=NUMBA_CACHE, fastmath=FASTMATH)
+def _is_singular(jac, cell, x, y, z, tol):
+    """True where J is singular to within the relative tolerance ``tol``.
+
+    Uses ``|det Jq| / (||Jq||_F ||adj Jq||_F)`` with Jq = dB/dq, i.e. per grid
+    cell, so that the test does not depend on units or on the cell aspect
+    ratio.  It lies between 1/3 and 1 times the ratio of the smallest to the
+    largest singular value of Jq.
+    """
+    n = jac.shape[0]
+    out = np.empty(n, dtype=np.bool_)
+    for m in range(n):
+        i, j, k = cell[m, 0], cell[m, 1], cell[m, 2]
+        hx, hy, hz = x[i + 1] - x[i], y[j + 1] - y[j], z[k + 1] - z[k]
+        a0, a1, a2 = jac[m, 0, 0] * hx, jac[m, 1, 0] * hx, jac[m, 2, 0] * hx
+        b0, b1, b2 = jac[m, 0, 1] * hy, jac[m, 1, 1] * hy, jac[m, 2, 1] * hy
+        c0, c1, c2 = jac[m, 0, 2] * hz, jac[m, 1, 2] * hz, jac[m, 2, 2] * hz
+        # The rows of the adjugate are cross products of the columns.
+        u0, u1, u2 = b1 * c2 - b2 * c1, b2 * c0 - b0 * c2, b0 * c1 - b1 * c0
+        v0, v1, v2 = c1 * a2 - c2 * a1, c2 * a0 - c0 * a2, c0 * a1 - c1 * a0
+        w0, w1, w2 = a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0
+        fro2 = a0 * a0 + a1 * a1 + a2 * a2 + b0 * b0 + b1 * b1 + b2 * b2
+        fro2 += c0 * c0 + c1 * c1 + c2 * c2
+        adj2 = u0 * u0 + u1 * u1 + u2 * u2 + v0 * v0 + v1 * v1 + v2 * v2
+        adj2 += w0 * w0 + w1 * w1 + w2 * w2
+        det = a0 * u0 + a1 * u1 + a2 * u2
+        out[m] = not (np.abs(det) > tol * np.sqrt(fro2) * np.sqrt(adj2))
+    return out
 
 
 def _remove_duplicate_nulls(
@@ -1725,6 +1799,19 @@ def _compute_poincare_for_cells(bx, by, bz, x, y, z, cells, max_depth, cos_tol):
     return pidx
 
 
+def _poincare_per_null(bx, by, bz, x, y, z, cell, max_depth, cos_tol):
+    """Poincare index of the cell of each null, computed once per cell.
+
+    Roots of one cell are contiguous in ``cell``.
+    """
+    first = np.ones(len(cell), dtype=bool)
+    first[1:] = np.any(cell[1:] != cell[:-1], axis=1)
+    pidx = _compute_poincare_for_cells(
+        bx, by, bz, x, y, z, np.ascontiguousarray(cell[first]), max_depth, cos_tol
+    )
+    return pidx[np.cumsum(first) - 1]
+
+
 # ============================================================
 # 8. Classification and current/divergence diagnostics
 # ============================================================
@@ -1759,7 +1846,12 @@ def _empty_classification(N):
 
 
 def _classify_nulls(
-    jacs, current_tol=1.0e-8, div_tol_rel=0.1, classify_traceless=False
+    jacs,
+    current_tol=1.0e-8,
+    div_tol_rel=0.1,
+    classify_traceless=False,
+    singular=None,
+    only_divergence=False,
 ):
     """Classify nulls from the physical Jacobian J = dB_i/dx_j (vectorised).
 
@@ -1770,7 +1862,9 @@ def _classify_nulls(
     a large divergence, or a zero eigenvalue) is NULL_TYPE_UNKNOWN.
 
     Eigenvectors have arbitrary sign, so ``spine_vec`` and ``fan_normal``
-    define axes, not oriented directions.  Non-finite Jacobians stay unknown.
+    define axes, not oriented directions.  Non-finite Jacobians and those
+    marked in the boolean array ``singular`` stay unknown.  With
+    ``only_divergence`` nothing but the divergence diagnostics is computed.
     """
     J = np.asarray(jacs, dtype=float)
     N = len(J)
@@ -1789,6 +1883,8 @@ def _classify_nulls(
         out["div_residual"][fin] = np.where(frob > 0.0, np.abs(trace) / frob, np.nan)
     dr = out["div_residual"]
     out["div_warning"][:] = np.isfinite(dr) & (dr > div_tol_rel)
+    if only_divergence:
+        return out
 
     curl = np.stack(
         [
@@ -1800,9 +1896,10 @@ def _classify_nulls(
     )
     cn = np.linalg.norm(curl, axis=1)
     out["curlB_vec"][fin] = curl
-    out["current_ratio"][fin] = cn / np.maximum(frob, 1.0e-300)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out["current_ratio"][fin] = np.where(frob > 0.0, cn / frob, np.nan)
     cr = out["current_ratio"]
-    out["is_potential"][:] = np.isfinite(cr) & (cr < current_tol)
+    out["is_potential"][:] = np.isfinite(cr) & (cr <= current_tol)
 
     Jc = Jf - (trace[:, None, None] / 3.0) * np.eye(3) if classify_traceless else Jf
 
@@ -1826,6 +1923,8 @@ def _classify_nulls(
             except np.linalg.LinAlgError:
                 pass
     out["eigenvalues"][fin] = ev
+    if singular is not None:
+        ok &= ~np.asarray(singular, dtype=bool)[fin]
 
     re = ev.real
     im = ev.imag
@@ -1889,7 +1988,9 @@ def _classify_nulls(
         # Potential nulls have a symmetric J, so the fan is perpendicular to
         # the spine; otherwise the fan is perpendicular when the current is
         # aligned with the spine.
-        perp = out["is_potential"][g] | (has_j & (out["j_perp_ratio"][g] < current_tol))
+        perp = out["is_potential"][g] | (
+            has_j & (out["j_perp_ratio"][g] <= current_tol)
+        )
         out["fan_is_perpendicular"][g] = perp
 
     return out
@@ -2066,58 +2167,101 @@ def topology_report(
     use : {"detJ", "poincare"}
         Which charge measure ``expected_charge`` is compared with.  The
         Poincare sum is a cell-level diagnostic, not an exact verification.
+
+    Returns
+    -------
+    dict
+        The Poincare index belongs to a cell, so ``poincare_counts`` (all
+        occupied cells), ``sum_poincare_regular`` and ``poincare_agreement``
+        (comparable cells) count each cell once; agreement means that the
+        index equals the summed charge of the nulls in the cell.  Of the
+        ``n_cells`` occupied cells, ``n_cells_poincare_valid`` are comparable:
+        those with a null on the cell surface or a singular null are not.
+        With ``use="poincare"``, ``charge_ok`` is None unless every occupied
+        cell is comparable.  ``n_cells_uncertified`` and
+        ``n_cells_root_overflow`` are not 0 when the list of nulls may be
+        incomplete.
     """
     use_l = str(use).lower()
     if use_l not in ("detj", "poincare"):
         raise ValueError('use must be "detJ" or "poincare".')
 
+    if expected_charge is not None:
+        if int(expected_charge) != expected_charge:
+            raise ValueError("expected_charge must be an integer.")
+        expected_charge = int(expected_charge)
+
     n = len(res.get("pos", []))
     detJ = np.asarray(res.get("detJ", np.empty(0)), dtype=float)
     if detJ.shape != (n,):
         detJ = _det3_batch(res["jacobian"])
-    sign_detJ = np.sign(detJ).astype(int)
+    singular = np.asarray(res.get("is_singular", detJ == 0.0), dtype=bool)
+    sign_detJ = np.where(singular, 0, np.sign(detJ)).astype(int)
     p = np.asarray(res.get("poincare", np.full(n, POINCARE_NOT_COMPUTED)), dtype=int)
     if p.shape != (n,):
         p = np.full(n, POINCARE_NOT_COMPUTED, dtype=int)
     poincare_computed = bool(p.size) and not np.all(p == POINCARE_NOT_COMPUTED)
-    preg = p[(p != POINCARE_DEGENERATE) & (p != POINCARE_NOT_COMPUTED)]
+
+    # The Poincare index belongs to the cell, not to each of its nulls.
+    if n:
+        _, first, inv = np.unique(
+            np.asarray(res["cell"]), axis=0, return_index=True, return_inverse=True
+        )
+        inv = inv.ravel()
+    else:
+        first = inv = np.empty(0, dtype=INDEX_DTYPE)
+    n_cells = len(first)
+    p_cell = p[first]
+    q_cell = np.zeros(n_cells, dtype=int)
+    np.add.at(q_cell, inv, sign_detJ)
+    # It is undefined if B = 0 on the cell surface, and has nothing to be
+    # compared with if a null of the cell is singular.
+    valid = (p_cell != POINCARE_DEGENERATE) & (p_cell != POINCARE_NOT_COMPUTED)
+    if n:
+        q = np.asarray(res["q"])
+        on_face = np.minimum(q, 1.0 - q).min(axis=1) <= FACE_Q_TOL
+        valid[inv[singular | on_face]] = False
+    n_valid = int(np.count_nonzero(valid))
+    agree = p_cell[valid] == q_cell[valid]
 
     out = {
         "n_nulls": n,
+        "n_singular": int(np.count_nonzero(singular)),
         "detJ": detJ,
         "sign_detJ": sign_detJ,
         "sign_detJ_counts": _count_values(sign_detJ),
         "sum_sign_detJ": int(sign_detJ.sum()),
         "poincare": p,
-        "poincare_counts": _count_values(p),
+        "poincare_counts": _count_values(p_cell),
         "poincare_computed": poincare_computed,
-        "sum_poincare_regular": int(preg.sum()),
+        "sum_poincare_regular": int(p_cell[valid].sum()),
+        "n_cells": n_cells,
+        "n_cells_poincare_valid": n_valid,
+        "n_cells_poincare_disagree": int(np.count_nonzero(~agree)),
+        "n_cells_uncertified": int(res.get("n_cells_uncertified", 0)),
+        "n_cells_root_overflow": int(res.get("n_cells_root_overflow", 0)),
+        "n_cells_zero_field": int(res.get("n_cells_zero_field", 0)),
         "null_type_counts": {
             null_type_name(k): v
             for k, v in _count_values(res.get("null_type", [])).items()
         },
     }
     if poincare_computed:
-        nonzero = (p == 1) | (p == -1)
-        out["poincare_agreement"] = (
-            float(np.mean(p[nonzero] == sign_detJ[nonzero]))
-            if nonzero.any()
-            else np.nan
-        )
+        out["poincare_agreement"] = float(np.mean(agree)) if n_valid else np.nan
 
     if expected_charge is not None:
-        out["expected_charge"] = int(expected_charge)
+        out["expected_charge"] = expected_charge
         if use_l == "poincare":
             out["charge_source_note"] = (
                 "Poincare sum is a cell-level diagnostic, not an exact verification."
             )
             out["charge_ok"] = (
-                (out["sum_poincare_regular"] == int(expected_charge))
-                if poincare_computed
+                (out["sum_poincare_regular"] == expected_charge)
+                if poincare_computed and n_valid == n_cells
                 else None
             )
         else:
-            out["charge_ok"] = out["sum_sign_detJ"] == int(expected_charge)
+            out["charge_ok"] = out["sum_sign_detJ"] == expected_charge
 
     res_keys = (
         "snapshot_resolution",
@@ -2143,21 +2287,25 @@ def topology_report(
         print(f"  total charge:      {out['sum_sign_detJ']}")
         print(f"  null types:        {out['null_type_counts']}")
         if poincare_computed:
-            print(f"  Poincare counts:   {out['poincare_counts']}")
-            print(f"  Poincare sum:      {out['sum_poincare_regular']} (regular)")
-            n_nonzero = int(np.count_nonzero((p == 1) | (p == -1)))
-            if n_nonzero:
+            print(f"  Poincare counts:   {out['poincare_counts']} (per cell)")
+            print(f"  Poincare sum:      {out['sum_poincare_regular']}")
+            if n_valid:
                 print(
                     "  Poincare agreement: "
                     f"{out['poincare_agreement']:.1%} "
-                    f"({n_nonzero} nonzero indices)"
+                    f"({n_valid} of {n_cells} cells comparable)"
                 )
             else:
-                print("  Poincare agreement: n/a (no nonzero indices)")
+                print("  Poincare agreement: n/a (no comparable cells)")
         else:
             print("  Poincare: not computed")
         if expected_charge is not None:
             print(f"  expected charge:  {expected_charge} (OK: {out['charge_ok']})")
+        print("completeness:")
+        print(f"  cells not verified:         {out['n_cells_uncertified']}")
+        print(f"  cells with roots discarded: {out['n_cells_root_overflow']}")
+        print(f"  cells with B = 0, skipped:  {out['n_cells_zero_field']}")
+        print(f"  singular nulls (charge 0):  {out['n_singular']}")
         if show_resolution and has_res:
             print("pair resolution:")
             print(f"  status:             {res['snapshot_resolution']}")
@@ -2178,20 +2326,23 @@ def topology_report(
                 f"isolated={res['n_isolated']}, "
                 f"degenerate={res['n_degenerate']}"
             )
-        if show_null_table and n > 0 and has_res:
+        if show_null_table and n > 0:
             nshow = min(int(max_rows), n)
             print(f"\nnull table: showing {nshow}/{n}")
-            print("   n | charge | type    | nearest opp | d [cells] | resolution")
+            head = "   n | charge | type   "
+            if has_res:
+                head += " | nearest opp | d [cells] | resolution"
+            print(head)
             for i in range(nshow):
-                m = int(res["nearest_opposite_index"][i])
-                d = res["nearest_opposite_distance_cells"][i]
                 tname = null_type_name(res["null_type"][i])
-                mstr = "-" if m < 0 else str(m)
-                dstr = "inf" if not np.isfinite(d) else f"{d:9.3f}"
-                print(
-                    f"{i:4d} | {sign_detJ[i]:+6d} | {tname:7s} | {mstr:>11s} | "
-                    f"{dstr:>9s} | {res['resolution_name'][i]}"
-                )
+                row = f"{i:4d} | {sign_detJ[i]:+6d} | {tname:7s}"
+                if has_res:
+                    m = int(res["nearest_opposite_index"][i])
+                    d = res["nearest_opposite_distance_cells"][i]
+                    mstr = "-" if m < 0 else str(m)
+                    dstr = "inf" if not np.isfinite(d) else f"{d:9.3f}"
+                    row += f" | {mstr:>11s} | {dstr:>9s} | {res['resolution_name'][i]}"
+                print(row)
             if nshow < n:
                 print(f"... {n - nshow} additional nulls not shown")
         pairs = res.get("opposite_pairs", [])
@@ -2298,6 +2449,7 @@ def find_magnetic_nulls(
     current_tol=1.0e-8,
     div_tol_rel=0.1,
     classify_traceless=False,
+    singular_tol=1.0e-6,
     field_dtype=None,
     max_roots_per_cell=8,
     root_duplicate_q_tol=1.0e-6,
@@ -2355,9 +2507,11 @@ def find_magnetic_nulls(
         at this depth (edge ``2**-certify_depth`` cells) are counted in
         ``n_cells_uncertified``; they occur only near degenerate nulls and
         near-coincident pairs (closer than about 0.005 cells in tests at the
-        default depth), whose nulls Newton usually still finds.  Near line or
-        sheet nulls the work per cell grows as ``2**certify_depth``.  0
-        disables it.
+        default depth), whose nulls Newton usually still finds.  Near line
+        (sheet) nulls the work per cell would grow as ``2**certify_depth``
+        (``4**certify_depth``), so it is capped at a fixed number of sub-boxes
+        that ordinary cells do not reach; capped cells are also counted in
+        ``n_cells_uncertified``.  0 disables it.
     poincare_diag : bool
         Compute the Poincare index of each null cell as a diagnostic.
     poincare_max_depth : int
@@ -2387,6 +2541,13 @@ def find_magnetic_nulls(
     classify_traceless : bool
         Classify with ``J - tr(J) I / 3``.  Charge and current diagnostics
         always use the raw J.
+    singular_tol : float
+        A null is marked singular (``is_singular``, charge 0, type unknown)
+        when the smallest singular value of its Jacobian, per grid cell, is
+        below about this fraction of the largest.  Line and sheet nulls of
+        float32 data otherwise appear as regular nulls created by rounding,
+        with ratios near 1e-8; the smallest ratio among 3e5 nulls of a random
+        field was 5e-4.
     field_dtype : numpy dtype or None
         Force the working field dtype.  None keeps the common input dtype
         (float32 stays float32).  Newton always works in float64.
@@ -2434,8 +2595,9 @@ def find_magnetic_nulls(
             interpolant.  For a null exactly on a cell face, edge or node the
             interpolant is only continuous, so J is the one-sided Jacobian of
             the cell that was kept.
-            ``detJ`` (N,), ``null_charge`` (N,) int: sign(det J), 0 only for a
-            numerically singular J.
+            ``detJ`` (N,), ``null_charge`` (N,) int: sign(det J), or 0 where
+            ``is_singular`` (N,) bool is True, i.e. J is numerically singular
+            (see ``singular_tol``).  ``n_singular`` counts them.
             ``total_charge`` int: sum of ``null_charge``.  For a fully
             periodic domain with all isolated nulls included, the expected
             sum is zero.  For an open volume the sum need not vanish; when B
@@ -2462,14 +2624,14 @@ def find_magnetic_nulls(
             ``div_residual`` = |tr J| / ||J||_F; ``div_warning`` =
             ``div_residual > div_tol_rel``.
             ``curlB_vec`` (N, 3); ``current_ratio`` = |curl B| / ||J||_F;
-            ``is_potential`` = ``current_ratio < current_tol``.
+            ``is_potential`` = ``current_ratio <= current_tol``.
             ``j_parallel`` (arbitrary sign; use abs), ``j_perp``: components
             of curl B along and across the spine; ``j_parallel_ratio``,
             ``j_perp_ratio``: same divided by |curl B|;
             ``current_spine_angle_deg``: angle between curl B and the spine
             axis, 0 (spine current) to 90 (fan current) degrees.
             ``fan_is_perpendicular``: True for potential nulls or when
-            ``j_perp_ratio < current_tol``; False when unclassified.
+            ``j_perp_ratio <= current_tol``; False when unclassified.
 
         Resolution (if ``add_resolution_diagnostics``)
             ``nearest_opposite_index`` (N,) int (-1 if none),
@@ -2500,14 +2662,18 @@ def find_magnetic_nulls(
             cells with and without roots); ``n_newton_attempts``;
             ``n_roots_before_dedup``; ``n_duplicates_removed``;
             ``n_cells_root_overflow``; ``n_cells_uncertified`` (cells with
-            sub-boxes undecided at ``certify_depth``); ``timing`` (seconds
-            per stage);
+            sub-boxes undecided at ``certify_depth``);
+            ``n_cells_zero_field`` (cells with B = 0 at all vertices, skipped
+            and included in ``n_candidates_failed``); ``timing`` (seconds per
+            stage);
             ``settings`` (parameters actually used).
 
     Notes
     -----
     * Degenerate nulls (line or sheet nulls, det J = 0, e.g. 2.5D fields) are
-      not reported: Newton cannot converge to a non-isolated root.
+      not located: Newton cannot converge to a non-isolated root.  Isolated
+      points of them can still be returned, when a start falls on the line or
+      rounding makes the root isolated; they are marked in ``is_singular``.
     * Periodic seam cells are not scanned; use :func:`pad_periodic`.
     * Field values are not validated, so that the routine never pays for an
       extra pass over the data.  Candidate cells with a NaN or infinite
@@ -2517,6 +2683,12 @@ def find_magnetic_nulls(
     """
     t_start = time.perf_counter()
     poincare_diag = _parse_bool(poincare_diag, "poincare_diag")
+    remove_duplicates = _parse_bool(remove_duplicates, "remove_duplicates")
+    classify = _parse_bool(classify, "classify")
+    classify_traceless = _parse_bool(classify_traceless, "classify_traceless")
+    add_resolution_diagnostics = _parse_bool(
+        add_resolution_diagnostics, "add_resolution_diagnostics"
+    )
     max_roots_per_cell = int(max_roots_per_cell)
     if max_roots_per_cell < 1:
         raise ValueError("max_roots_per_cell must be >= 1.")
@@ -2541,11 +2713,20 @@ def find_magnetic_nulls(
         ("det_tol", det_tol),
         ("det_tol_rel", det_tol_rel),
         ("q_tol", q_tol),
+        ("singular_tol", singular_tol),
+        ("current_tol", current_tol),
+        ("div_tol_rel", div_tol_rel),
+        ("resolution_marginal_threshold", resolution_marginal_threshold),
+        ("resolution_resolved_threshold", resolution_resolved_threshold),
     ):
         if not (np.isfinite(val) and val >= 0.0):
             raise ValueError(f"{name} must be finite and >= 0.")
     if b_tol == 0.0 and b_tol_rel == 0.0:
         raise ValueError("b_tol and b_tol_rel cannot both be 0.")
+    if resolution_marginal_threshold > resolution_resolved_threshold:
+        raise ValueError(
+            "resolution_marginal_threshold must be <= resolution_resolved_threshold."
+        )
 
     raw = [np.asarray(a) for a in (bx, by, bz)]
     input_dtypes = tuple(a.dtype for a in raw)
@@ -2611,6 +2792,7 @@ def find_magnetic_nulls(
         n_attempts,
         n_overflow,
         n_uncertified,
+        n_zero,
     ) = _refine_in_chunks(
         bx, by, bz, x, y, z, refine_cells, chunk_size, do_parallel, kernel_args
     )
@@ -2644,14 +2826,15 @@ def find_magnetic_nulls(
     t_dedup = time.perf_counter() - t0
 
     detJ = _det3_batch(jac)
-    null_charge = np.sign(detJ).astype(int)
+    singular = _is_singular(jac, cell, x, y, z, float(singular_tol))
+    null_charge = np.where(singular, 0, np.sign(detJ)).astype(int)
 
     # --- Poincare ----------------------------------------------------------
     t0 = time.perf_counter()
     if poincare_diag and len(cell):
         cos_tol = math.cos(math.radians(float(poincare_max_angle_deg)))
-        pidx = _compute_poincare_for_cells(
-            bx, by, bz, x, y, z, np.ascontiguousarray(cell), poincare_max_depth, cos_tol
+        pidx = _poincare_per_null(
+            bx, by, bz, x, y, z, cell, poincare_max_depth, cos_tol
         )
     else:
         pidx = np.full(len(cell), POINCARE_NOT_COMPUTED, dtype=np.int32)
@@ -2664,11 +2847,9 @@ def find_magnetic_nulls(
         current_tol=current_tol,
         div_tol_rel=div_tol_rel,
         classify_traceless=classify_traceless,
+        singular=singular,
+        only_divergence=not classify,
     )
-    if not classify:
-        keep_div = {k: cdict[k] for k in ("div_residual", "div_warning")}
-        cdict = _empty_classification(len(pos))
-        cdict.update(keep_div)
     t_classify = time.perf_counter() - t0
 
     result = {
@@ -2679,6 +2860,8 @@ def find_magnetic_nulls(
         "jacobian": jac,
         "detJ": detJ,
         "null_charge": null_charge,
+        "is_singular": singular,
+        "n_singular": int(np.count_nonzero(singular)),
         "total_charge": int(null_charge.sum()),
         "poincare": pidx,
         **cdict,
@@ -2694,6 +2877,7 @@ def find_magnetic_nulls(
         "n_duplicates_removed": int(n_dup),
         "n_cells_root_overflow": int(n_overflow),
         "n_cells_uncertified": int(n_uncertified),
+        "n_cells_zero_field": int(n_zero),
     }
 
     t0 = time.perf_counter()
@@ -2739,6 +2923,7 @@ def find_magnetic_nulls(
         "current_tol": float(current_tol),
         "div_tol_rel": float(div_tol_rel),
         "classify_traceless": bool(classify_traceless),
+        "singular_tol": float(singular_tol),
         "nstarts": NEWTON_STARTS_PER_CANDIDATE,
         "max_roots_per_cell": max_roots_per_cell,
         "root_duplicate_q_tol": float(root_duplicate_q_tol),
@@ -2770,6 +2955,13 @@ def find_magnetic_nulls(
                 f"[null finder] {n_uncertified} cell(s) with sub-boxes undecided "
                 f"at certify_depth={certify_depth} (degenerate nulls or "
                 "near-coincident pairs)"
+            )
+        if n_zero:
+            print(f"[null finder] {n_zero} cell(s) with B = 0 everywhere, skipped")
+        if result["n_singular"]:
+            print(
+                f"[null finder] {result['n_singular']} singular null(s) "
+                "(charge 0, see is_singular)"
             )
         if n_overflow:
             print(

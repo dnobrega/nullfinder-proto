@@ -100,8 +100,8 @@ coordinates consistent with their locations.
 
 **Jacobian and charge.** `J[a, b] = dB_a/dx_b` of the cell interpolant.
 `null_charge = sign(det J)`: A and As nulls have charge +1, B and Bs nulls −1.
-Nulls with a numerically singular `J` (`is_singular`) have charge 0 and
-type unknown; keep the regular ones with `~res["is_singular"]`.
+Nulls with a nearly singular `J` are flagged in `is_singular`: their charge
+and type are not reliable. Keep the others with `~res["is_singular"]`.
 For a null lying exactly on a cell face, edge or node the interpolant is only
 continuous there, so `J` is the one-sided Jacobian of the cell that was kept.
 
@@ -121,8 +121,9 @@ res = find_magnetic_nulls(*pad_periodic(bx, by, bz, x, y, z, axes=(0, 1)))
 
 | Key | Meaning |
 |---|---|
-| `poincare` | Numerical approximation to the topological degree of B/‖B‖ over the cell surface, refined adaptively. For an isolated, non-degenerate null it should agree with `null_charge` if the surface integral is adequately resolved and B does not vanish on the cell boundary. Opposite-charge pairs in a cell can cancel (net degree 0). The sentinel 99 means B = 0 at a sampled surface point. The index belongs to the cell: `topology_report` counts each cell once and compares the index with the summed charge of its nulls, leaving out cells with a null on their surface or a singular null. |
-| `is_singular` | The smallest singular value of the Jacobian (per grid cell) is below about `singular_tol = 1e-6` times the largest. Typical of line and sheet nulls, which rounding in float32 data turns into apparently regular nulls. |
+| `poincare` | Numerical approximation to the topological degree of B/‖B‖ over the cell surface, refined adaptively. For an isolated, non-degenerate null it should agree with `null_charge` if the surface integral is adequately resolved and B does not vanish on the cell boundary. Opposite-charge pairs in a cell can cancel (net degree 0). The sentinel 99 means B = 0 at a sampled surface point. The index belongs to the cell: `topology_report` counts each cell once and compares the index with the summed charge of its nulls, leaving out cells with a null on their surface or with det J = 0. |
+| `is_singular` | The smallest singular value of the Jacobian (per grid cell) is below about `singular_tol = 1e-6` times the largest. Typical of line and sheet nulls, which rounding in float32 data turns into apparently regular nulls. The flag changes nothing else. |
+| `is_verified` | Every root of the cell of this null is accounted for. False in cells counted in `n_cells_uncertified` or `n_cells_root_overflow`, and everywhere with `certify_depth=0`. |
 | `nearest_opposite_distance_cells` | Distance to the nearest opposite-charge null in fractional index space (`cell + q`), i.e. in grid cells along each axis, also on stretched or anisotropic grids. |
 | `resolution_name` | `resolved` (≥ 1 cell), `marginal` (0.5–1), `unresolved` (< 0.5), `isolated` (no opposite charge present), `degenerate` (charge 0). Thresholds are parameters. |
 | `div_residual` | ‖tr J‖ / ‖J‖_F. The trilinear interpolant is not pointwise solenoidal even for discretely solenoidal data; values of a few × 1e-2 are normal for turbulence-like fields. `div_warning` uses `div_tol_rel = 0.1`. |

@@ -63,7 +63,7 @@ def test_box_limit_is_not_reached_by_ordinary_cells():
     assert not r["is_singular"].any()
 
 
-def test_line_null_points_are_marked_singular():
+def test_line_null_points_are_flagged():
     # The line passes through Newton starts, which are accepted as they are.
     x = np.array([-0.5, 0.5])
     r = run(*sample(lambda X, Y, Z: (X, -Y, 0 * Z), x, x, x), x, x, x)
@@ -76,14 +76,12 @@ def test_line_null_points_are_marked_singular():
 
 
 @pytest.mark.filterwarnings("ignore:max_roots_per_cell")
-def test_line_null_of_float32_data_gives_no_regular_nulls():
+def test_line_null_of_float32_data_is_flagged():
     # Rounding turns the line into isolated roots with sign(det J) = +-1.
     results = [rotated_line_null(s, np.float32) for s in range(10)]
     assert sum(len(r["pos"]) for r in results) > 10
     for r in results:
         assert r["is_singular"].all()
-        assert np.all(r["null_charge"] == 0)
-        assert np.all(r["null_type"] == nf.NULL_TYPE_UNKNOWN)
 
 
 def test_line_null_is_not_certified_absent():
@@ -111,6 +109,8 @@ def test_singular_measure_follows_singular_values():
     s = np.stack([np.ones(200), rng.uniform(0.1, 1, 200), 0.1 * ratio], axis=1)
     J = np.einsum("nij,nj,nkj->nik", U, s, V)
     x = np.arange(2.0)
-    flag = core._is_singular(J, np.zeros((200, 3), dtype=np.int64), x, x, x, 1e-6)
-    assert np.all(flag[0.1 * ratio < 1e-6])
-    assert not np.any(flag[0.1 * ratio > 3.1e-6])
+    cell = np.zeros((200, 3), dtype=np.int64)
+    rcond, inv_norm = core._jacobian_conditioning(J, cell, x, x, x)
+    assert np.all(rcond <= 1.001 * s[:, 2])
+    assert np.all(rcond >= 0.999 * s[:, 2] / 3)
+    np.testing.assert_allclose(inv_norm, np.linalg.norm(1 / s, axis=1), rtol=1e-5)

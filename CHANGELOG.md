@@ -16,11 +16,12 @@
   and seeds dropped by the `max_seed_starts` cap); none are missed now.
 
 - `is_singular` (per null), `n_singular` and the parameter `singular_tol`
-  (default 1e-6).  Nulls whose Jacobian is numerically singular get charge 0
-  and type unknown.
+  (default 1e-6).  They flag nulls whose Jacobian is nearly singular, so that
+  charge and type are not reliable; the flag changes nothing else.
+- `is_verified` (per null): every root of its cell is accounted for.
 - `n_cells_zero_field`: cells with B = 0 at all vertices, now skipped.
 - `topology_report` returns and prints the cells not verified, with
-  discarded roots or with B = 0, and the singular nulls; it also returns
+  discarded roots or with B = 0, and the near-singular nulls; it also returns
   `n_cells`, `n_cells_poincare_valid` and `n_cells_poincare_disagree`.
 
 ### Fixed
@@ -31,9 +32,14 @@
   counted in `n_cells_uncertified`.  Cells of white noise need up to
   about 2000, so ordinary fields are not affected.
 - **Line nulls.** In float32 data, rounding turned an oblique line null into
-  many nulls with charge ±1 and type A or B; they are now marked singular.
+  many nulls with charge ±1 and type A or B; `is_singular` now flags them.
   In float64 data the Krawczyk test could show such a cell to be empty by
   dividing by a determinant at rounding level; it is now inconclusive there.
+- **Close roots of equal charge.** Distinct nulls closer than 0.001 cells were
+  merged after having been found and verified.  Roots are now merged only if
+  they coincide to within the error of their positions.
+- Field magnitudes are computed in float64: the squares of float32 values
+  below about 1e-23 or above 1e19 under- or overflowed.
 - **Poincaré totals in `topology_report`.** The index of a cell was counted
   once per null in it, so a cell with three nulls and index +1 added +3.
   Counts, sum and agreement are now per cell, and the agreement compares the

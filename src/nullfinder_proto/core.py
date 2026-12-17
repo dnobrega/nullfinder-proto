@@ -409,9 +409,10 @@ def _cell_bscale(bx, by, bz, i, j, k):
     for dz in range(2):
         for dy in range(2):
             for dx in range(2):
-                b0 = bx[i + dx, j + dy, k + dz]
-                b1 = by[i + dx, j + dy, k + dz]
-                b2 = bz[i + dx, j + dy, k + dz]
+                # float64: the squares of float32 values can under/overflow.
+                b0 = np.float64(bx[i + dx, j + dy, k + dz])
+                b1 = np.float64(by[i + dx, j + dy, k + dz])
+                b2 = np.float64(bz[i + dx, j + dy, k + dz])
                 bmax = max(bmax, np.sqrt(b0 * b0 + b1 * b1 + b2 * b2))
     return bmax
 
@@ -1033,7 +1034,8 @@ CERTIFY_INFLATION = 1.0 / 16.0
 
 # Sub-boxes visited per cell before the verification gives up and counts the
 # cell as uncertified.  Smooth fields need up to a few hundred and white
-# noise up to about 2000; only line and sheet nulls reach this limit.
+# noise up to about 2000; line and sheet nulls reach this limit, and so can
+# three nulls closer than about 0.003 cells at a large certify_depth.
 CERTIFY_MAX_BOXES = 5_000
 
 
@@ -1444,9 +1446,9 @@ def _refine_in_chunks(
     Peak temporary memory is about ``1.2 kB * chunk_size * max_roots_per_cell/8``
     instead of growing with the total number of candidates.
     """
-    max_roots_per_cell = kernel_args[-2]
+    certify_depth, max_roots_per_cell = kernel_args[-3:-1]
     n = len(candidates)
-    pos, q, bnorm, jac, cell = [], [], [], [], []
+    pos, q, bnorm, jac, cell, verified = [], [], [], [], [], []
     n_with_root = 0
     n_attempts = 0
     n_overflow = 0
@@ -1466,6 +1468,8 @@ def _refine_in_chunks(
             bnorm.append(bn[fm])
             jac.append(jj[fm])
             cell.append(np.repeat(chunk, max_roots_per_cell, axis=0)[fm])
+            complete = (unres == 0) & ~over & (certify_depth > 0)
+            verified.append(np.repeat(complete, max_roots_per_cell)[fm])
             n_with_root += int(np.count_nonzero(nroots))
             n_attempts += int(attempts.sum())
             n_overflow += int(np.count_nonzero(over))
@@ -1481,6 +1485,7 @@ def _refine_in_chunks(
             np.concatenate(q),
             np.concatenate(bnorm),
             np.concatenate(jac),
+            np.concatenate(verified),
             n_with_root,
             n_attempts,
             n_overflow,
@@ -1493,6 +1498,7 @@ def _refine_in_chunks(
         np.empty((0, 3)),
         np.empty(0),
         np.empty((0, 3, 3)),
+        np.empty(0, dtype=bool),
         0,
         0,
         0,
@@ -1526,16 +1532,17 @@ def _det3_batch(jac):
 
 
 @njit(cache=NUMBA_CACHE, fastmath=FASTMATH)
-def _is_singular(jac, cell, x, y, z, tol):
-    """True where J is singular to within the relative tolerance ``tol``.
+def _jacobian_conditioning(jac, cell, x, y, z):
+    """Conditioning of Jq = dB/dq, the Jacobian per grid cell.
 
-    Uses ``|det Jq| / (||Jq||_F ||adj Jq||_F)`` with Jq = dB/dq, i.e. per grid
-    cell, so that the test does not depend on units or on the cell aspect
-    ratio.  It lies between 1/3 and 1 times the ratio of the smallest to the
-    largest singular value of Jq.
+    Returns ``rcond = |det Jq| / (||Jq||_F ||adj Jq||_F)``, between 1/3 and 1
+    times the ratio of the smallest to the largest singular value, and
+    ``inv_norm = ||Jq^-1||_F``, so that a residual |B| corresponds to a position
+    error of up to about ``inv_norm * |B|`` cells.
     """
     n = jac.shape[0]
-    out = np.empty(n, dtype=np.bool_)
+    rcond = np.zeros(n)
+    inv_norm = np.full(n, np.inf)
     for m in range(n):
         i, j, k = cell[m, 0], cell[m, 1], cell[m, 2]
         hx, hy, hz = x[i + 1] - x[i], y[j + 1] - y[j], z[k + 1] - z[k]
@@ -1550,48 +1557,66 @@ def _is_singular(jac, cell, x, y, z, tol):
         fro2 += c0 * c0 + c1 * c1 + c2 * c2
         adj2 = u0 * u0 + u1 * u1 + u2 * u2 + v0 * v0 + v1 * v1 + v2 * v2
         adj2 += w0 * w0 + w1 * w1 + w2 * w2
-        det = a0 * u0 + a1 * u1 + a2 * u2
-        out[m] = not (np.abs(det) > tol * np.sqrt(fro2) * np.sqrt(adj2))
-    return out
+        det = np.abs(a0 * u0 + a1 * u1 + a2 * u2)
+        if det > 0.0:
+            inv_norm[m] = np.sqrt(adj2) / det
+            rcond[m] = 1.0 / (np.sqrt(fro2) * inv_norm[m])
+    return rcond, inv_norm
+
+
+# Two roots are the same null if they are closer than the larger of these two:
+# a floor for roots clamped to the cell, and a multiple of the position error
+# estimated from their residuals (both in cell units).
+SAME_ROOT_Q_FLOOR = 4.0e-6
+SAME_ROOT_ERROR_FACTOR = 4.0
 
 
 def _remove_duplicate_nulls(
-    pos, cell, q, bnorm, jac, x, y, z, duplicate_tol, duplicate_tol_factor
+    pos, cell, q, bnorm, charge, rcond, inv_norm, x, y, z, tol_abs, tol_factor
 ):
-    """Merge same-charge roots closer than a local tolerance.
+    """Indices of the nulls to keep after merging repeated roots.
 
-    Two roots are linked when their charges match and their distance is at
-    most ``duplicate_tol_factor * min(h_a, h_b)`` (or ``duplicate_tol`` if
-    given).  Opposite-charge roots are never merged.  In each connected
-    component the root with the smallest residual is kept.
+    Two roots are linked when their charges match, their distance is at most
+    ``tol_factor * min(h_a, h_b)`` and they coincide to within the error of
+    their positions, so that distinct roots are kept however close.  If
+    ``tol_abs`` is given, it replaces the last two conditions.  Opposite-charge
+    roots are never merged.  In each connected component the root with the
+    smallest residual is kept; among equal residuals, the one with the best
+    conditioned Jacobian, so that the choice does not depend on axis direction.
     """
     n = len(pos)
+    everything = np.arange(n)
     if n <= 1:
-        return pos, cell, q, bnorm, jac, 0
+        return everything
 
-    charge = np.sign(_det3_batch(jac)).astype(int)
     hlocal = _local_h_for_cells(cell, x, y, z)
-
-    if duplicate_tol is None:
-        search_radius = float(duplicate_tol_factor) * float(np.max(hlocal))
+    if tol_abs is None:
+        search_radius = float(tol_factor) * float(np.max(hlocal))
     else:
-        search_radius = float(duplicate_tol)
+        search_radius = float(tol_abs)
     if not np.isfinite(search_radius) or search_radius <= 0.0:
-        return pos, cell, q, bnorm, jac, 0
+        return everything
 
     pairs = cKDTree(pos).query_pairs(search_radius, output_type="ndarray")
     if len(pairs) == 0:
-        return pos, cell, q, bnorm, jac, 0
+        return everything
 
     a, b = pairs[:, 0], pairs[:, 1]
     d = np.linalg.norm(pos[a] - pos[b], axis=1)
-    if duplicate_tol is None:
-        tol = float(duplicate_tol_factor) * np.minimum(hlocal[a], hlocal[b])
+    link = charge[a] == charge[b]
+    if tol_abs is None:
+        link &= d <= float(tol_factor) * np.minimum(hlocal[a], hlocal[b])
+        d_cells = np.linalg.norm((cell[a] + q[a]) - (cell[b] + q[b]), axis=1)
+        with np.errstate(invalid="ignore"):
+            err = np.where(bnorm > 0.0, bnorm * inv_norm, 0.0)
+        err[rcond == 0.0] = np.inf
+        link &= d_cells <= np.maximum(
+            SAME_ROOT_Q_FLOOR, SAME_ROOT_ERROR_FACTOR * (err[a] + err[b])
+        )
     else:
-        tol = np.full(len(a), float(duplicate_tol))
-    link = (charge[a] == charge[b]) & (d <= tol)
+        link &= d <= float(tol_abs)
     if not np.any(link):
-        return pos, cell, q, bnorm, jac, 0
+        return everything
 
     parent = np.arange(n)
 
@@ -1607,12 +1632,11 @@ def _remove_duplicate_nulls(
             parent[rv] = ru
 
     roots = np.array([find(u) for u in range(n)])
-    keep = []
-    for r in np.unique(roots):
-        members = np.where(roots == r)[0]
-        keep.append(members[np.argmin(bnorm[members])])
-    keep = np.sort(np.asarray(keep, dtype=int))
-    return pos[keep], cell[keep], q[keep], bnorm[keep], jac[keep], int(n - len(keep))
+    # Best member first within each component.
+    order = np.lexsort((-rcond, bnorm, roots))
+    first = np.ones(n, dtype=bool)
+    first[1:] = roots[order][1:] != roots[order][:-1]
+    return np.sort(order[first])
 
 
 # ============================================================
@@ -1850,7 +1874,6 @@ def _classify_nulls(
     current_tol=1.0e-8,
     div_tol_rel=0.1,
     classify_traceless=False,
-    singular=None,
     only_divergence=False,
 ):
     """Classify nulls from the physical Jacobian J = dB_i/dx_j (vectorised).
@@ -1862,9 +1885,8 @@ def _classify_nulls(
     a large divergence, or a zero eigenvalue) is NULL_TYPE_UNKNOWN.
 
     Eigenvectors have arbitrary sign, so ``spine_vec`` and ``fan_normal``
-    define axes, not oriented directions.  Non-finite Jacobians and those
-    marked in the boolean array ``singular`` stay unknown.  With
-    ``only_divergence`` nothing but the divergence diagnostics is computed.
+    define axes, not oriented directions.  Non-finite Jacobians stay unknown.
+    With ``only_divergence`` nothing but the divergence diagnostics is computed.
     """
     J = np.asarray(jacs, dtype=float)
     N = len(J)
@@ -1923,8 +1945,6 @@ def _classify_nulls(
             except np.linalg.LinAlgError:
                 pass
     out["eigenvalues"][fin] = ev
-    if singular is not None:
-        ok &= ~np.asarray(singular, dtype=bool)[fin]
 
     re = ev.real
     im = ev.imag
@@ -2145,6 +2165,30 @@ def _count_values(arr):
     return {int(v): int(c) for v, c in zip(vals, counts, strict=True)}
 
 
+def _cells_touching_face_nulls(cells, null_cell, q):
+    """True for each row of ``cells`` with a null of the list on its surface.
+
+    The null may be listed under a neighbour that shares the face, edge or node.
+    """
+    null_cell, q = np.asarray(null_cell), np.asarray(q)
+    step = (q >= 1.0 - FACE_Q_TOL).astype(int) - (q <= FACE_Q_TOL).astype(int)
+    on = step.any(axis=1)
+    if not on.any():
+        return np.zeros(len(cells), dtype=bool)
+    base, step = null_cell[on], step[on]
+    touched = np.concatenate(
+        [base + step * np.array(m) for m in np.ndindex(2, 2, 2)], axis=0
+    )
+    touched = np.unique(touched, axis=0)
+    both, inverse = np.unique(
+        np.concatenate([touched, cells]), axis=0, return_inverse=True
+    )
+    hit = np.zeros(len(both), dtype=bool)
+    inverse = inverse.ravel()
+    hit[inverse[: len(touched)]] = True
+    return hit[inverse[len(touched) :]]
+
+
 def topology_report(
     res,
     expected_charge=None,
@@ -2176,7 +2220,7 @@ def topology_report(
         (comparable cells) count each cell once; agreement means that the
         index equals the summed charge of the nulls in the cell.  Of the
         ``n_cells`` occupied cells, ``n_cells_poincare_valid`` are comparable:
-        those with a null on the cell surface or a singular null are not.
+        those with a null on the cell surface or with det J = 0 are not.
         With ``use="poincare"``, ``charge_ok`` is None unless every occupied
         cell is comparable.  ``n_cells_uncertified`` and
         ``n_cells_root_overflow`` are not 0 when the list of nulls may be
@@ -2196,7 +2240,7 @@ def topology_report(
     if detJ.shape != (n,):
         detJ = _det3_batch(res["jacobian"])
     singular = np.asarray(res.get("is_singular", detJ == 0.0), dtype=bool)
-    sign_detJ = np.where(singular, 0, np.sign(detJ)).astype(int)
+    sign_detJ = np.sign(detJ).astype(int)
     p = np.asarray(res.get("poincare", np.full(n, POINCARE_NOT_COMPUTED)), dtype=int)
     if p.shape != (n,):
         p = np.full(n, POINCARE_NOT_COMPUTED, dtype=int)
@@ -2204,7 +2248,7 @@ def topology_report(
 
     # The Poincare index belongs to the cell, not to each of its nulls.
     if n:
-        _, first, inv = np.unique(
+        cells, first, inv = np.unique(
             np.asarray(res["cell"]), axis=0, return_index=True, return_inverse=True
         )
         inv = inv.ravel()
@@ -2214,13 +2258,12 @@ def topology_report(
     p_cell = p[first]
     q_cell = np.zeros(n_cells, dtype=int)
     np.add.at(q_cell, inv, sign_detJ)
-    # It is undefined if B = 0 on the cell surface, and has nothing to be
-    # compared with if a null of the cell is singular.
+    # It is undefined if B = 0 on the cell surface, which is shared with the
+    # neighbouring cells, and has nothing to be compared with if det J = 0.
     valid = (p_cell != POINCARE_DEGENERATE) & (p_cell != POINCARE_NOT_COMPUTED)
     if n:
-        q = np.asarray(res["q"])
-        on_face = np.minimum(q, 1.0 - q).min(axis=1) <= FACE_Q_TOL
-        valid[inv[singular | on_face]] = False
+        valid[inv[sign_detJ == 0]] = False
+        valid &= ~_cells_touching_face_nulls(cells, res["cell"], res["q"])
     n_valid = int(np.count_nonzero(valid))
     agree = p_cell[valid] == q_cell[valid]
 
@@ -2302,10 +2345,13 @@ def topology_report(
         if expected_charge is not None:
             print(f"  expected charge:  {expected_charge} (OK: {out['charge_ok']})")
         print("completeness:")
-        print(f"  cells not verified:         {out['n_cells_uncertified']}")
+        unverified = out["n_cells_uncertified"]
+        if res.get("settings", {}).get("certify_depth") == 0:
+            unverified = "all (certify_depth=0)"
+        print(f"  cells not verified:         {unverified}")
         print(f"  cells with roots discarded: {out['n_cells_root_overflow']}")
         print(f"  cells with B = 0, skipped:  {out['n_cells_zero_field']}")
-        print(f"  singular nulls (charge 0):  {out['n_singular']}")
+        print(f"  near-singular nulls:        {out['n_singular']}")
         if show_resolution and has_res:
             print("pair resolution:")
             print(f"  status:             {res['snapshot_resolution']}")
@@ -2523,9 +2569,10 @@ def find_magnetic_nulls(
         Merge same-charge roots of the same null (from neighbouring cells or
         different starts).
     duplicate_tol : float or None
-        Absolute merge distance (coordinate units).  If None, use
-        ``duplicate_tol_factor * min(h_a, h_b)``, with h the smallest local
-        grid spacing of each root's cell.
+        Absolute merge distance (coordinate units).  If None, roots are merged
+        when they coincide to within the error of their positions, and never
+        beyond ``duplicate_tol_factor * min(h_a, h_b)``, with h the smallest
+        local grid spacing of each root's cell.
     duplicate_tol_factor : float
         Local merge-distance factor used when ``duplicate_tol`` is None.
     classify : bool
@@ -2542,12 +2589,12 @@ def find_magnetic_nulls(
         Classify with ``J - tr(J) I / 3``.  Charge and current diagnostics
         always use the raw J.
     singular_tol : float
-        A null is marked singular (``is_singular``, charge 0, type unknown)
-        when the smallest singular value of its Jacobian, per grid cell, is
-        below about this fraction of the largest.  Line and sheet nulls of
-        float32 data otherwise appear as regular nulls created by rounding,
-        with ratios near 1e-8; the smallest ratio among 3e5 nulls of a random
-        field was 5e-4.
+        A null is flagged in ``is_singular`` when the smallest singular value
+        of its Jacobian, per grid cell, is below about this fraction of the
+        largest.  The flag changes nothing else.  Line and sheet nulls of
+        float32 data appear, because of rounding, as isolated nulls with ratios
+        near 1e-8, whose charge and type mean nothing; the smallest ratio among
+        3e5 nulls of a random field was 5e-4.
     field_dtype : numpy dtype or None
         Force the working field dtype.  None keeps the common input dtype
         (float32 stays float32).  Newton always works in float64.
@@ -2595,9 +2642,14 @@ def find_magnetic_nulls(
             interpolant.  For a null exactly on a cell face, edge or node the
             interpolant is only continuous, so J is the one-sided Jacobian of
             the cell that was kept.
-            ``detJ`` (N,), ``null_charge`` (N,) int: sign(det J), or 0 where
-            ``is_singular`` (N,) bool is True, i.e. J is numerically singular
-            (see ``singular_tol``).  ``n_singular`` counts them.
+            ``detJ`` (N,), ``null_charge`` (N,) int: sign(det J), 0 only if
+            det J is exactly 0.
+            ``is_singular`` (N,) bool: J is nearly singular, so that rounding or
+            interpolation errors can change the charge and the type (see
+            ``singular_tol``).  ``n_singular`` counts them.
+            ``is_verified`` (N,) bool: every root of the cell of this null is
+            accounted for.  False if the cell counts in ``n_cells_uncertified``
+            or ``n_cells_root_overflow``, or if ``certify_depth`` is 0.
             ``total_charge`` int: sum of ``null_charge``.  For a fully
             periodic domain with all isolated nulls included, the expected
             sum is zero.  For an open volume the sum need not vanish; when B
@@ -2673,7 +2725,7 @@ def find_magnetic_nulls(
     * Degenerate nulls (line or sheet nulls, det J = 0, e.g. 2.5D fields) are
       not located: Newton cannot converge to a non-isolated root.  Isolated
       points of them can still be returned, when a start falls on the line or
-      rounding makes the root isolated; they are marked in ``is_singular``.
+      rounding makes the root isolated; they are flagged in ``is_singular``.
     * Periodic seam cells are not scanned; use :func:`pad_periodic`.
     * Field values are not validated, so that the routine never pays for an
       extra pass over the data.  Candidate cells with a NaN or infinite
@@ -2788,6 +2840,7 @@ def find_magnetic_nulls(
         q,
         bnorm,
         jac,
+        verified,
         n_with_root,
         n_attempts,
         n_overflow,
@@ -2809,25 +2862,31 @@ def find_magnetic_nulls(
 
     # --- duplicates --------------------------------------------------------
     t0 = time.perf_counter()
-    n_dup = 0
-    if remove_duplicates and len(pos) > 1:
-        pos, cell, q, bnorm, jac, n_dup = _remove_duplicate_nulls(
+    detJ = _det3_batch(jac)
+    null_charge = np.sign(detJ).astype(int)
+    rcond, inv_norm = _jacobian_conditioning(jac, cell, x, y, z)
+    if remove_duplicates:
+        keep = _remove_duplicate_nulls(
             pos,
             cell,
             q,
             bnorm,
-            jac,
+            null_charge,
+            rcond,
+            inv_norm,
             x,
             y,
             z,
             duplicate_tol,
             float(duplicate_tol_factor),
         )
+        if len(keep) < len(pos):
+            pos, cell, q, bnorm, jac = (v[keep] for v in (pos, cell, q, bnorm, jac))
+            detJ, null_charge, rcond = (v[keep] for v in (detJ, null_charge, rcond))
+            verified = verified[keep]
+    n_dup = n_roots_before_dedup - len(pos)
+    singular = ~(rcond > float(singular_tol))
     t_dedup = time.perf_counter() - t0
-
-    detJ = _det3_batch(jac)
-    singular = _is_singular(jac, cell, x, y, z, float(singular_tol))
-    null_charge = np.where(singular, 0, np.sign(detJ)).astype(int)
 
     # --- Poincare ----------------------------------------------------------
     t0 = time.perf_counter()
@@ -2847,7 +2906,6 @@ def find_magnetic_nulls(
         current_tol=current_tol,
         div_tol_rel=div_tol_rel,
         classify_traceless=classify_traceless,
-        singular=singular,
         only_divergence=not classify,
     )
     t_classify = time.perf_counter() - t0
@@ -2862,6 +2920,7 @@ def find_magnetic_nulls(
         "null_charge": null_charge,
         "is_singular": singular,
         "n_singular": int(np.count_nonzero(singular)),
+        "is_verified": verified,
         "total_charge": int(null_charge.sum()),
         "poincare": pidx,
         **cdict,
@@ -2960,8 +3019,8 @@ def find_magnetic_nulls(
             print(f"[null finder] {n_zero} cell(s) with B = 0 everywhere, skipped")
         if result["n_singular"]:
             print(
-                f"[null finder] {result['n_singular']} singular null(s) "
-                "(charge 0, see is_singular)"
+                f"[null finder] {result['n_singular']} near-singular null(s) "
+                "(see is_singular)"
             )
         if n_overflow:
             print(

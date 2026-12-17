@@ -93,3 +93,22 @@ def test_extreme_float32_field_scales(scale):
     r = run(*B, *UNIT)
     assert r["null_charge"].tolist() == [-1]
     assert r["n_cells_zero_field"] == 0
+
+
+def test_cell_whose_index_disagrees_is_not_verified():
+    # Two opposite roots 7e-7 cells apart are merged by root_duplicate_q_tol;
+    # the cell index (0) then differs from the charge of what is left (-1).
+    s = 2.0**-22
+
+    def pair(X, Y, Z):
+        return 16 * (X * Z - s * s), -(1 + 16 * Z) * Y, Z - X
+
+    kw = {"certify_depth": 28, "b_tol_rel": 1e-16}
+    r = run(*sample(pair, *UNIT), *UNIT, **kw)
+    assert len(r["pos"]) == 1
+    assert r["n_cells_degree_mismatch"] == 1
+    assert not r["is_verified"].any()
+    both = run(*sample(pair, *UNIT), *UNIT, root_duplicate_q_tol=1e-9, **kw)
+    assert sorted(both["null_charge"]) == [-1, 1]
+    assert both["is_verified"].all()
+    assert both["n_cells_degree_mismatch"] == 0

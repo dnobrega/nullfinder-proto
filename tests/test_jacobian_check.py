@@ -28,8 +28,12 @@ def test_off_by_default():
     a, b = run(*B, x, x, x), run(*B, x, x, x, jacobian_check=True)
     assert set(b) - set(a) == {
         "jacobian_fd",
+        "jacobian_fd_diff",
         "null_type_fd",
+        "curlB_vec_fd",
         "current_ratio_fd",
+        "current_ratio_err",
+        "fan_margin",
         "type_stable",
     }
     for key in ("pos", "jacobian", "null_type", "current_ratio"):
@@ -81,8 +85,13 @@ def test_types_of_the_benchmark_field():
 
     assert correct(r["null_type"]) == 11
     assert correct(r["null_type_fd"]) == 14
-    assert (~r["type_stable"]).sum() == 3
-    assert nf.topology_report(r, verbose=False)["n_type_unstable"] == 3
+    # Every wrong trilinear type is flagged, and a few right ones.
+    stable = r["type_stable"]
+    assert correct(np.where(stable, r["null_type"], 0)) == stable.sum() == 8
+    rep = nf.topology_report(r, verbose=False)
+    assert rep["n_type_unstable"] == 6
+    parts = ("n_type_differ", "n_type_unknown", "n_type_near_limit")
+    assert sum(rep[k] for k in parts) == 6
 
 
 def test_no_nulls_and_tiny_grids():
@@ -100,3 +109,84 @@ def test_needs_classification():
     x = np.arange(4.0)
     with pytest.raises(ValueError, match="classify"):
         run(*[np.ones((4, 4, 4))] * 3, x, x, x, jacobian_check=True, classify=False)
+
+
+def harmonic(X, Y, Z, eps=1e-4):
+    """Curl- and divergence-free; radial B null at the origin, almost isotropic fan.
+
+    Each Jacobian adds a rotation of order h**2 to the fan, enough to make it
+    spiral while h**2 > eps, and both agree on the wrong type.
+    """
+    return (
+        (1 + eps) * X + 3 * X * X * Y - Y**3,
+        (1 - eps) * Y + X**3 - 3 * X * Y * Y,
+        -2 * Z,
+    )
+
+
+@pytest.mark.parametrize("h", [0.1, 0.05, 0.025, 0.0125])
+def test_false_spiral_on_which_both_jacobians_agree_is_flagged(h):
+    g = [(np.arange(6) - 2.5) * h] * 3
+    r = run(*sample(harmonic, *g), *g, jacobian_check=True)
+    assert r["null_charge"].tolist() == [-1]
+    assert not r["type_stable"][0]
+    assert abs(r["fan_margin"][0]) < 0.5 * r["jacobian_fd_diff"][0]
+
+
+def test_radial_fan_resolved_by_the_grid_is_stable():
+    for h in (0.00625, 0.003125):
+        g = [(np.arange(6) - 2.5) * h] * 3
+        r = run(*sample(harmonic, *g), *g, jacobian_check=True)
+        assert r["type_stable"][0]
+        assert r["null_type"][0] == nf.NULL_TYPE_B
+        assert r["fan_margin"][0] > 0
+
+
+def test_fan_margin_of_linear_fields():
+    rng = np.random.default_rng(3)
+    x = np.array([-0.5, 0.5])
+    for a in (0.2, 0.5, 0.8):
+        Q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        J = Q @ np.array([[1.5, -a, 0], [a, 0.5, 0], [0, 0, -2]]) @ Q.T
+        r = run(
+            *sample(
+                lambda X, Y, Z, J=J: np.einsum("ij,j...->i...", J, [X, Y, Z]), *[x] * 3
+            ),
+            *[x] * 3,
+            jacobian_check=True,
+        )
+        exact = (0.5 - a) / np.linalg.norm(J)
+        np.testing.assert_allclose(r["fan_margin"][0], exact, atol=1e-12)
+        np.testing.assert_allclose(r["jacobian_fd_diff"][0], 0, atol=1e-12)
+
+
+def test_current_error_compares_vectors():
+    # The spurious current of the two Jacobians has opposite sign here, so the
+    # difference of their magnitudes would hide it.
+    g = [(np.arange(6) - 2.5) * 0.05] * 3
+    r = run(*sample(harmonic, *g), *g, jacobian_check=True)
+    c, c_fd = r["curlB_vec"][0], r["curlB_vec_fd"][0]
+    assert c[2] * c_fd[2] < 0
+    norm = np.linalg.norm(r["jacobian"][0])
+    np.testing.assert_allclose(
+        r["current_ratio_err"][0], np.linalg.norm(c - c_fd) / norm
+    )
+    assert (
+        r["current_ratio_err"][0]
+        > r["current_ratio"][0] + r["current_ratio_fd"][0] - 1e-15
+    )
+
+
+def test_unknown_types_are_counted_apart(capsys):
+    x = np.array([-0.5, 0.5])
+    J = np.diag([1.0, 1e-10, -1 - 1e-10])
+    r = run(
+        *sample(lambda X, Y, Z: (X, 1e-10 * Y, (-1 - 1e-10) * Z), *[x] * 3),
+        *[x] * 3,
+        jacobian_check=True,
+    )
+    rep = nf.topology_report(r)
+    assert np.allclose(r["jacobian"][0], J)
+    assert rep["n_type_unknown"] == rep["n_type_unstable"] == 1
+    assert rep["n_type_differ"] == 0
+    assert "unknown: 1" in capsys.readouterr().out

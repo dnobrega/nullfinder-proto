@@ -1897,17 +1897,37 @@ def _compute_poincare_for_cells(bx, by, bz, x, y, z, cells, max_depth, cos_tol):
     return pidx
 
 
-def _poincare_per_null(bx, by, bz, x, y, z, cell, max_depth, cos_tol):
-    """Poincare index of the cell of each null, computed once per cell.
+def _cell_groups(cell):
+    """First null of each cell and the cell row of each null.
 
-    Roots of one cell are contiguous in ``cell``.
+    Roots of one cell are contiguous in the output of the search.
     """
     first = np.ones(len(cell), dtype=bool)
     first[1:] = np.any(cell[1:] != cell[:-1], axis=1)
+    return np.flatnonzero(first), np.cumsum(first) - 1
+
+
+def _poincare_per_null(bx, by, bz, x, y, z, cell, first, inv, max_depth, cos_tol):
+    """Poincare index of the cell of each null, computed once per cell."""
     pidx = _compute_poincare_for_cells(
         bx, by, bz, x, y, z, np.ascontiguousarray(cell[first]), max_depth, cos_tol
     )
-    return pidx[np.cumsum(first) - 1]
+    return pidx[inv]
+
+
+def _degree_check(cells, inv, p_cell, sign_detJ, null_cell, q, period_cells):
+    """Per occupied cell: is its Poincare index comparable, and the charge sum.
+
+    ``inv`` maps each null to its row of ``cells``.  The index is not
+    comparable if B = 0 on the cell surface (a null of the list lies on it, or
+    the index is the sentinel 99), if it was not computed, or if a null of the
+    cell has det J = 0.
+    """
+    q_cell = np.bincount(inv, weights=sign_detJ, minlength=len(cells)).astype(int)
+    valid = (p_cell != POINCARE_DEGENERATE) & (p_cell != POINCARE_NOT_COMPUTED)
+    valid[inv[sign_detJ == 0]] = False
+    valid &= ~_cells_touching_face_nulls(cells, null_cell, q, period_cells)
+    return valid, q_cell
 
 
 # ============================================================
@@ -2179,6 +2199,39 @@ def _finite_difference_jacobian(bx, by, bz, x, y, z, cell, q, periodic):
     return jac
 
 
+# The type counts as stable only if the fan is farther from the radial/spiral
+# limit than this fraction of the difference between the two Jacobians.
+TYPE_MARGIN_FACTOR = 0.5
+
+
+def _fan_margin(jac, fan_normal):
+    """Signed distance of the fan from the radial/spiral limit, over ||J||_F.
+
+    In an orthonormal basis of the invariant plane of the fan (normal to
+    ``fan_normal``), J restricted to it is M = [[p, u], [v, t]], with fan
+    eigenvalues (p + t) / 2 +- sqrt(s**2 - a**2), s = |((p - t) / 2,
+    (u + v) / 2)| and a = (v - u) / 2.  Returns (s - |a|) / ||J||_F: positive
+    for a radial fan, negative for a spiral one, NaN without a fan.  It changes
+    by at most about ||dJ||_F / ||J||_F under a perturbation dJ.
+    """
+    n = np.asarray(fan_normal, dtype=float)
+    out = np.full(len(n), np.nan)
+    ok = np.all(np.isfinite(n), axis=1)
+    if not ok.any():
+        return out
+    n, J = n[ok], np.asarray(jac, dtype=float)[ok]
+    helper = np.zeros_like(n)
+    helper[np.arange(len(n)), np.argmin(np.abs(n), axis=1)] = 1.0
+    e1 = _unit_rows(np.cross(n, helper))
+    e2 = np.cross(n, e1)
+    Je1, Je2 = np.einsum("nij,nj->ni", J, e1), np.einsum("nij,nj->ni", J, e2)
+    p, t = np.einsum("ni,ni->n", e1, Je1), np.einsum("ni,ni->n", e2, Je2)
+    u, v = np.einsum("ni,ni->n", e1, Je2), np.einsum("ni,ni->n", e2, Je1)
+    s_ = np.hypot(0.5 * (p - t), 0.5 * (u + v))
+    out[ok] = (s_ - np.abs(0.5 * (v - u))) / np.linalg.norm(J, axis=(1, 2))
+    return out
+
+
 # ============================================================
 # 9. Opposite-charge resolution diagnostics
 # ============================================================
@@ -2434,15 +2487,14 @@ def topology_report(
         first = inv = np.empty(0, dtype=INDEX_DTYPE)
     n_cells = len(first)
     p_cell = p[first]
-    q_cell = np.zeros(n_cells, dtype=int)
-    np.add.at(q_cell, inv, sign_detJ)
-    # It is undefined if B = 0 on the cell surface, which is shared with the
-    # neighbouring cells, and has nothing to be compared with if det J = 0.
-    valid = (p_cell != POINCARE_DEGENERATE) & (p_cell != POINCARE_NOT_COMPUTED)
     if n:
-        valid[inv[sign_detJ == 0]] = False
         period_cells = res.get("settings", {}).get("period_cells", (0, 0, 0))
-        valid &= ~_cells_touching_face_nulls(cells, res["cell"], res["q"], period_cells)
+        valid, q_cell = _degree_check(
+            cells, inv, p_cell, sign_detJ, res["cell"], res["q"], period_cells
+        )
+    else:
+        valid = q_cell = np.zeros(0, dtype=int)
+        valid = valid.astype(bool)
     n_valid = int(np.count_nonzero(valid))
     agree = p_cell[valid] == q_cell[valid]
 
@@ -2469,7 +2521,15 @@ def topology_report(
         },
     }
     if "type_stable" in res:
-        out["n_type_unstable"] = int(np.count_nonzero(~res["type_stable"]))
+        unstable = ~np.asarray(res["type_stable"], dtype=bool)
+        t, t_fd = np.asarray(res["null_type"]), np.asarray(res["null_type_fd"])
+        unknown = (t == NULL_TYPE_UNKNOWN) | (t_fd == NULL_TYPE_UNKNOWN)
+        charge_fd = np.sign(_det3_batch(res["jacobian_fd"])).astype(int)
+        differ = ~unknown & ((t != t_fd) | (charge_fd != sign_detJ))
+        out["n_type_unstable"] = int(np.count_nonzero(unstable))
+        out["n_type_unknown"] = int(np.count_nonzero(unknown))
+        out["n_type_differ"] = int(np.count_nonzero(differ))
+        out["n_type_near_limit"] = int(np.count_nonzero(unstable & ~unknown & ~differ))
     if poincare_computed:
         out["poincare_agreement"] = float(np.mean(agree)) if n_valid else np.nan
 
@@ -2513,7 +2573,9 @@ def topology_report(
         if "n_type_unstable" in out:
             print(
                 f"  type not stable:   {out['n_type_unstable']} of {n} "
-                "(differs with the finite-difference Jacobian)"
+                f"(types differ: {out['n_type_differ']}, unknown: "
+                f"{out['n_type_unknown']}, near the radial/spiral limit: "
+                f"{out['n_type_near_limit']})"
             )
         if poincare_computed:
             print(f"  Poincare counts:   {out['poincare_counts']} (per cell)")
@@ -2536,6 +2598,8 @@ def topology_report(
             unverified = "all (certify_depth=0)"
         print(f"  cells not verified:         {unverified}")
         print(f"  cells with roots discarded: {out['n_cells_root_overflow']}")
+        if poincare_computed:
+            print(f"  cells whose index differs:  {out['n_cells_poincare_disagree']}")
         print(f"  cells with B = 0, skipped:  {out['n_cells_zero_field']}")
         print(f"  near-singular nulls:        {out['n_singular']}")
         if show_resolution and has_res:
@@ -2856,8 +2920,10 @@ def find_magnetic_nulls(
             interpolation errors can change the charge and the type (see
             ``singular_tol``).  ``n_singular`` counts them.
             ``is_verified`` (N,) bool: every root of the cell of this null is
-            accounted for.  False if the cell counts in ``n_cells_uncertified``
-            or ``n_cells_root_overflow``, or if ``certify_depth`` is 0.
+            accounted for.  False if the cell counts in ``n_cells_uncertified``,
+            ``n_cells_root_overflow`` or ``n_cells_degree_mismatch`` (its
+            Poincare index differs from the summed charge of its nulls), or if
+            ``certify_depth`` is 0.
             ``total_charge`` int: sum of ``null_charge``.  For a fully
             periodic domain with all isolated nulls included, the expected
             sum is zero.  For an open volume the sum need not vanish; when B
@@ -2885,12 +2951,21 @@ def find_magnetic_nulls(
             at the nodes, interpolated to ``pos``.  The derivatives of the
             trilinear interpolant (``jacobian``) have a first-order error, so in
             a resolved smooth field ``jacobian_fd`` is the more accurate one.
-            ``null_type_fd``, ``current_ratio_fd``: as ``null_type`` and
-            ``current_ratio``, from ``jacobian_fd``.  The difference between
-            the two current ratios estimates the error of ``current_ratio``.
+            ``null_type_fd``, ``curlB_vec_fd``, ``current_ratio_fd``: as
+            ``null_type``, ``curlB_vec`` and ``current_ratio``, from
+            ``jacobian_fd``.
+            ``current_ratio_err`` (N,): |curlB_vec - curlB_vec_fd| / ||J||_F, of
+            the size of the error of ``current_ratio`` (not a bound).
+            ``jacobian_fd_diff`` (N,): ||J - J_fd||_F / ||J||_F.
+            ``fan_margin`` (N,): distance of the fan from the radial/spiral
+            limit, over ||J||_F; positive for a radial fan, negative for a
+            spiral one, NaN without a fan.
             ``type_stable`` (N,) bool: both Jacobians give the same known type
-            and the same charge.  Where False, the grid does not determine the
-            type.
+            and the same charge, and for both the fan is farther from the
+            radial/spiral limit than ``0.5 * jacobian_fd_diff``.  Where False,
+            the grid does not determine the type.  For nulls closer than one
+            cell to a null of opposite charge (see ``resolution_name``) True
+            does not guarantee the type either.
 
         Current and divergence (raw J; curl B, not divided by mu0)
             ``div_residual`` = |tr J| / ||J||_F; ``div_warning`` =
@@ -2936,8 +3011,10 @@ def find_magnetic_nulls(
             ``n_cells_root_overflow``; ``n_cells_uncertified`` (cells with
             sub-boxes undecided at ``certify_depth``);
             ``n_cells_zero_field`` (cells with B = 0 at all vertices, skipped
-            and included in ``n_candidates_failed``); ``timing`` (seconds per
-            stage);
+            and included in ``n_candidates_failed``);
+            ``n_cells_degree_mismatch`` (cells whose Poincare index, where
+            comparable, differs from the summed charge of their nulls);
+            ``timing`` (seconds per stage);
             ``settings`` (parameters actually used).
 
     Notes
@@ -3081,8 +3158,9 @@ def find_magnetic_nulls(
     if n_overflow:
         warnings.warn(
             f"max_roots_per_cell={max_roots_per_cell} was reached in "
-            f"{n_overflow} cell(s). Additional distinct roots were "
-            "discarded. Increase max_roots_per_cell to avoid losing roots.",
+            f"{n_overflow} cell(s); further roots were discarded.  They may be "
+            "distinct nulls or repeated convergence to one weakly conditioned "
+            "null.  Increase max_roots_per_cell to keep them.",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -3119,13 +3197,22 @@ def find_magnetic_nulls(
 
     # --- Poincare ----------------------------------------------------------
     t0 = time.perf_counter()
+    first, inv = _cell_groups(cell)
     if poincare_diag and len(cell):
         cos_tol = math.cos(math.radians(float(poincare_max_angle_deg)))
         pidx = _poincare_per_null(
-            bx, by, bz, x, y, z, cell, poincare_max_depth, cos_tol
+            bx, by, bz, x, y, z, cell, first, inv, poincare_max_depth, cos_tol
         )
+        # A cell whose index differs from the charge of its nulls has lost a
+        # root or holds a spurious one.
+        comparable, q_cell = _degree_check(
+            cell[first], inv, pidx[first], null_charge, cell, q, period_cells
+        )
+        mismatch = comparable & (pidx[first] != q_cell)
+        verified = verified & ~mismatch[inv]
     else:
         pidx = np.full(len(cell), POINCARE_NOT_COMPUTED, dtype=np.int32)
+        mismatch = np.zeros(len(first), dtype=bool)
     t_poincare = time.perf_counter() - t0
 
     # --- classification ----------------------------------------------------
@@ -3149,11 +3236,23 @@ def find_magnetic_nulls(
         )
         charge_fd = np.sign(_det3_batch(jac_fd))
         stable = (fd["null_type"] == cdict["null_type"]) & (charge_fd == null_charge)
+        norm = np.linalg.norm(jac, axis=(1, 2))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            diff = np.linalg.norm(jac - jac_fd, axis=(1, 2)) / norm
+            curl_err = np.linalg.norm(cdict["curlB_vec"] - fd["curlB_vec"], axis=1)
+            curl_err /= norm
+        margin = _fan_margin(jac, cdict["fan_normal"])
+        margin_fd = _fan_margin(jac_fd, fd["fan_normal"])
+        clear = np.fmin(np.abs(margin), np.abs(margin_fd)) > TYPE_MARGIN_FACTOR * diff
         cdict.update(
             jacobian_fd=jac_fd,
             null_type_fd=fd["null_type"],
+            curlB_vec_fd=fd["curlB_vec"],
             current_ratio_fd=fd["current_ratio"],
-            type_stable=stable & (cdict["null_type"] != NULL_TYPE_UNKNOWN),
+            current_ratio_err=curl_err,
+            jacobian_fd_diff=diff,
+            fan_margin=margin,
+            type_stable=stable & clear & (cdict["null_type"] != NULL_TYPE_UNKNOWN),
         )
     t_classify = time.perf_counter() - t0
 
@@ -3184,6 +3283,7 @@ def find_magnetic_nulls(
         "n_cells_root_overflow": int(n_overflow),
         "n_cells_uncertified": int(n_uncertified),
         "n_cells_zero_field": int(n_zero),
+        "n_cells_degree_mismatch": int(np.count_nonzero(mismatch)),
     }
 
     t0 = time.perf_counter()

@@ -19,7 +19,15 @@
   listed once, and distances between nulls are to the nearest image.
 - `jacobian_check` (off by default): a second Jacobian of each null from
   second-order finite differences at the nodes (`jacobian_fd`,
-  `null_type_fd`, `current_ratio_fd`) and `type_stable`.
+  `null_type_fd`, `curlB_vec_fd`, `current_ratio_fd`), the error estimate
+  `current_ratio_err`, `jacobian_fd_diff`, `fan_margin` (distance from the
+  radial/spiral limit) and `type_stable`, which also requires the fan to be
+  clear of that limit, so that a spiral type on which both Jacobians agree
+  by chance is flagged.
+- `n_cells_degree_mismatch`: cells whose Poincaré index differs from the
+  summed charge of their nulls.  Their nulls are not `is_verified`.
+- `topology_report` splits unstable types into differing, unknown and near
+  the radial/spiral limit.
 - `is_singular` (per null), `n_singular` and the parameter `singular_tol`
   (default 1e-6).  They flag nulls whose Jacobian is nearly singular, so that
   charge and type are not reliable; the flag changes nothing else.

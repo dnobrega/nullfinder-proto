@@ -46,7 +46,7 @@ def test_root_storage_overflow_is_not_mislabelled_degenerate():
     # must report root loss, but must not call this regular pair degenerate.
     x = np.linspace(-1, 1, 6) + 0.11
     B = sample(bilinear_pair(0.0025, 1.0), x, x, x)
-    with pytest.warns(RuntimeWarning, match="Additional distinct roots were discarded"):
+    with pytest.warns(RuntimeWarning, match="further roots were discarded"):
         capped = run(*B, x, x, x, max_roots_per_cell=1)
     assert len(capped["pos"]) == 1
     assert capped["n_cells_root_overflow"] == 1

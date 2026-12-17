@@ -128,7 +128,8 @@ a spurious current, even when the nulls are well separated. With
 `find_magnetic_nulls(..., jacobian_check=True)` the Jacobian of each null is also
 computed from second-order finite differences at the nodes around it
 (`jacobian_fd`, `null_type_fd`, `current_ratio_fd`), and `type_stable` tells
-whether both give the same type and charge.
+whether both give the same type and charge, with the fan clearly away from the
+limit between radial and spiral (`fan_margin`).
 
 To keep only the nulls whose type can be trusted:
 
@@ -145,11 +146,11 @@ reliable = res["type_stable"] & separated
 |---|---|
 | `poincare` | Numerical approximation to the topological degree of B/‖B‖ over the cell surface, refined adaptively. For an isolated, non-degenerate null it should agree with `null_charge` if the surface integral is adequately resolved and B does not vanish on the cell boundary. Opposite-charge pairs in a cell can cancel (net degree 0). The sentinel 99 means B = 0 at a sampled surface point. The index belongs to the cell: `topology_report` counts each cell once and compares the index with the summed charge of its nulls, leaving out cells with a null on their surface or with det J = 0. |
 | `is_singular` | The smallest singular value of the Jacobian (per grid cell) is below about `singular_tol = 1e-6` times the largest. Typical of line and sheet nulls, which rounding in float32 data turns into apparently regular nulls. The flag changes nothing else. |
-| `is_verified` | Every root of the cell of this null is accounted for. False in cells counted in `n_cells_uncertified` or `n_cells_root_overflow`, and everywhere with `certify_depth=0`. |
+| `is_verified` | Every root of the cell of this null is accounted for. False in cells counted in `n_cells_uncertified`, `n_cells_root_overflow` or `n_cells_degree_mismatch` (Poincaré index different from the summed charge of the cell), and everywhere with `certify_depth=0`. |
 | `nearest_opposite_distance_cells` | Distance to the nearest opposite-charge null in fractional index space (`cell + q`), i.e. in grid cells along each axis, also on stretched or anisotropic grids. |
 | `resolution_name` | `resolved` (≥ 1 cell), `marginal` (0.5–1), `unresolved` (< 0.5), `isolated` (no opposite charge present), `degenerate` (charge 0). Thresholds are parameters. |
-| `type_stable` | Only with `jacobian_check=True`. The trilinear and the finite-difference Jacobians give the same known type and charge. Where False, the grid does not determine the type. In a smooth, resolved field `null_type_fd` is the more accurate one. Read it together with `resolution_name`: for `unresolved` nulls the type is not reliable even where `type_stable` is True, because both Jacobians vary within the cell. |
-| `current_ratio` | ‖curl B‖ / ‖J‖_F, from 0 to √2. The trilinear interpolant adds a spurious current of first order in the grid spacing, so `is_potential` (`current_tol = 1e-8`) is False for practically any sampled field; with `jacobian_check=True`, the difference from `current_ratio_fd` estimates that error. |
+| `type_stable` | Only with `jacobian_check=True`. The trilinear and the finite-difference Jacobians give the same known type and charge, and for both the fan is farther from the radial/spiral limit (`fan_margin`) than half their difference (`jacobian_fd_diff`). Both Jacobians can agree on a spurious spiral when the fan is nearly isotropic; the margin catches it. Where False, the grid does not determine the type. In a smooth, resolved field `null_type_fd` is the more accurate one. Read it together with `resolution_name`: for `unresolved` nulls the type is not reliable even where `type_stable` is True, because both Jacobians vary within the cell. |
+| `current_ratio` | ‖curl B‖ / ‖J‖_F, from 0 to √2. The trilinear interpolant adds a spurious current of first order in the grid spacing, so `is_potential` (`current_tol = 1e-8`) is False for practically any sampled field; with `jacobian_check=True`, `current_ratio_err` (difference of the two curl vectors over ‖J‖_F) is of the size of that error; it was larger than the actual error for 95% of the nulls of smooth test fields, and twice it for 99%. |
 | `div_residual` | ‖tr J‖ / ‖J‖_F. The trilinear interpolant is not pointwise solenoidal even for discretely solenoidal data; values of a few × 1e-2 are normal for turbulence-like fields. `div_warning` uses `div_tol_rel = 0.1`. |
 | `current_spine_angle_deg` | Angle between `curl B` and the spine axis: 0° for a pure spine current (spiral nulls), 90° for a pure fan current. |
 | `total_charge` | Sum of detected null charges. For a fully periodic domain with all isolated nulls accounted for, the net charge is expected to be zero. In an open volume, the total charge need not vanish: when B is nonzero on the boundary, it equals the degree of the field-direction map on that boundary. |

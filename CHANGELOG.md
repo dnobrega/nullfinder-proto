@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.1 — 2026-12-18
+
+### Added
+- `fan_tilt_deg`: angle between the spine and the fan normal.
+- With `jacobian_check=True`: `spine_vec_fd`, `fan_normal_fd`,
+  `current_spine_angle_deg_fd` and `fan_tilt_deg_fd`, from the
+  finite-difference Jacobian.  The direction of a weak current from the
+  trilinear Jacobian can be wrong by tens of degrees; in a test field with
+  axial current, sampled on faces and centred with the Bifrost operators,
+  the finite-difference angle matched the exact one and the native curl.
+
+### Changed
+- Documentation of `current_spine_angle_deg`: axial current does not imply a
+  spiral null, 90° does not imply current in a tilted fan, and the angle is
+  not reliable where `current_ratio <= 2 * current_ratio_err`.
+- `topology_report` prints "cells with incomplete certification" instead of
+  "cells with undecided boxes": the count also includes proven roots that
+  could not be stored.
+
 ## 0.2.0 — 2026-12-18
 
 ### Added

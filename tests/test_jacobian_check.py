@@ -35,6 +35,10 @@ def test_off_by_default():
         "current_ratio_err",
         "fan_margin",
         "type_stable",
+        "spine_vec_fd",
+        "fan_normal_fd",
+        "current_spine_angle_deg_fd",
+        "fan_tilt_deg_fd",
     }
     for key in ("pos", "jacobian", "null_type", "current_ratio"):
         np.testing.assert_array_equal(a[key], b[key])
@@ -190,3 +194,93 @@ def test_unknown_types_are_counted_apart(capsys):
     assert rep["n_type_unknown"] == rep["n_type_unstable"] == 1
     assert rep["n_type_differ"] == 0
     assert "unknown: 1" in capsys.readouterr().out
+
+
+def axial_current(w, n):
+    """Solenoidal, periodic in x and y, curl B = (0, 0, w (cos x + cos y)).
+
+    Upper null at (0, 0, ln 1.6): vertical spine, horizontal fan, curl B =
+    (0, 0, 2 w).  Lower null at (0, pi, ln 0.4): no current.
+    """
+    h = 2 * np.pi / n
+    x = (np.arange(n) - 0.37) * h
+    y = (np.arange(n) - 0.61) * h
+    z = np.linspace(-2.4, 2.4, n) + 0.013
+
+    def field(X, Y, Z):
+        e = np.exp(-Z)
+        return (
+            -e * np.sin(X) - w * np.sin(Y),
+            -0.6 * e * np.sin(Y) + w * np.sin(X),
+            1 - e * (np.cos(X) + 0.6 * np.cos(Y)),
+        )
+
+    P = nf.pad_periodic(*sample(field, x, y, z), x, y, z, axes=(0, 1))
+    r = run(*P, periodic_axes=(0, 1), jacobian_check=True)
+    assert len(r["pos"]) == 2
+    return r, np.argmax(r["pos"][:, 2])
+
+
+@pytest.mark.parametrize("n", [24, 48])
+def test_direction_of_a_weak_current(n):
+    r, i = axial_current(0.01, n)
+    assert r["current_spine_angle_deg"][i] > 30  # exact: 0
+    assert r["current_ratio"][i] <= 2 * r["current_ratio_err"][i]
+    assert r["current_spine_angle_deg_fd"][i] < 0.01
+    np.testing.assert_allclose(r["curlB_vec_fd"][i], [0, 0, 0.02], atol=1e-3)
+    np.testing.assert_allclose(abs(r["spine_vec_fd"][i, 2]), 1, atol=1e-5)
+
+
+def test_strong_current_direction_agrees():
+    r, i = axial_current(0.25, 48)
+    assert r["current_ratio"][i] > 2 * r["current_ratio_err"][i]
+    assert r["current_spine_angle_deg"][i] < 5
+    assert r["current_spine_angle_deg_fd"][i] < 0.01
+
+
+def linear(J):
+    x = np.array([-0.5, 0.5])
+
+    def field(X, Y, Z):
+        return np.einsum("ij,j...->i...", J, [X, Y, Z])
+
+    return run(*sample(field, *[x] * 3), *[x] * 3, jacobian_check=True)
+
+
+def test_fan_tilt():
+    # Spine: eigenvector of the eigenvalue of isolated sign; fan normal: left
+    # eigenvector of that eigenvalue.
+    rng = np.random.default_rng(1)
+    for J, tilt in (
+        (np.diag([1.0, 1.5, -2.5]), None),
+        (np.array([[4.0, 0, 0], [0, 0.25, 0], [6, 6, -4.25]]), None),
+        (np.array([[1.0, 0, 0], [0, 1, 0], [0.5, 0, -2]]), 9.462322),
+    ):
+        Q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        r = linear(Q @ J @ Q.T)
+        w, v = np.linalg.eig(J)
+        lw, lv = np.linalg.eig(J.T)
+        k = np.flatnonzero(np.sign(w.real) != np.sign(np.sign(w.real).sum()))[0]
+        s, n = v[:, k].real, lv[:, np.argmin(abs(lw - w[k]))].real
+        exact = np.degrees(
+            np.arccos(abs(s @ n) / np.linalg.norm(s) / np.linalg.norm(n))
+        )
+        np.testing.assert_allclose(r["fan_tilt_deg"][0], exact, atol=1e-6)
+        np.testing.assert_allclose(r["fan_tilt_deg_fd"][0], exact, atol=1e-6)
+        if tilt is not None:
+            np.testing.assert_allclose(exact, tilt, atol=1e-6)
+    np.testing.assert_allclose(linear(np.diag([1.0, 1.5, -2.5]))["fan_tilt_deg"], 0)
+
+
+def test_current_perpendicular_to_the_spine_can_leave_the_fan():
+    r = linear(np.array([[4.0, 0, 0], [0, 0.25, 0], [6, 6, -4.25]]))
+    np.testing.assert_allclose(r["current_spine_angle_deg"], 90.0, atol=1e-10)
+    c, n = r["curlB_vec"][0], r["fan_normal"][0]
+    elevation = np.degrees(np.arcsin(abs(c @ n) / np.linalg.norm(c)))
+    np.testing.assert_allclose(elevation, 13.631092598, atol=1e-7)
+
+
+def test_axial_current_can_be_radial():
+    r = linear(np.array([[-0.625, -0.01, 0], [0.01, -0.375, 0], [0, 0, 1]]))
+    assert r["null_type"][0] == nf.NULL_TYPE_A
+    np.testing.assert_allclose(r["current_spine_angle_deg"], 0.0, atol=1e-10)

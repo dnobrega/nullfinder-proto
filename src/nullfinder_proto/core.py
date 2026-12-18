@@ -1962,6 +1962,7 @@ def _empty_classification(N):
         "current_spine_angle_deg": np.full(N, np.nan),
         "is_potential": np.zeros(N, dtype=bool),
         "fan_is_perpendicular": np.zeros(N, dtype=bool),
+        "fan_tilt_deg": np.full(N, np.nan),
     }
 
 
@@ -2108,6 +2109,14 @@ def _classify_nulls(
             has_j & (out["j_perp_ratio"][g] <= current_tol)
         )
         out["fan_is_perpendicular"][g] = perp
+        # Angle between the spine and the fan normal: 0 for a fan
+        # perpendicular to the spine.  Axes, so the sign does not matter.
+        out["fan_tilt_deg"][g] = np.degrees(
+            np.arctan2(
+                np.linalg.norm(np.cross(spine, fan_n), axis=1),
+                np.abs(np.einsum("ij,ij->i", spine, fan_n)),
+            )
+        )
 
     return out
 
@@ -2458,7 +2467,8 @@ def topology_report(
         cell is comparable.  ``n_cells_unverified`` counts the occupied cells
         with a null that is not ``is_verified``, for any reason; the reasons
         are counted apart, and may overlap: ``n_cells_uncertified`` (boxes
-        undecided by the verification, also in cells left without nulls),
+        undecided by the verification, or a proven root that could not be
+        stored; also in cells left without nulls),
         ``n_cells_root_overflow`` and ``n_cells_poincare_disagree``.
     """
     use_l = str(use).lower()
@@ -2607,7 +2617,7 @@ def topology_report(
         if res.get("settings", {}).get("certify_depth") == 0:
             unverified = "all (certify_depth=0)"
         print(f"  occupied cells not verified: {unverified}")
-        print(f"  cells with undecided boxes: {out['n_cells_uncertified']}")
+        print(f"  cells with incomplete certification: {out['n_cells_uncertified']}")
         print(f"  cells with roots discarded: {out['n_cells_root_overflow']}")
         if poincare_computed:
             print(f"  cells whose index differs:  {out['n_cells_poincare_disagree']}")
@@ -2968,6 +2978,9 @@ def find_magnetic_nulls(
             ``current_ratio_err`` (N,): |curlB_vec - curlB_vec_fd| / ||J||_F, of
             the size of the error of ``current_ratio`` (not a bound).
             ``jacobian_fd_diff`` (N,): ||J - J_fd||_F / ||J||_F.
+            ``spine_vec_fd``, ``fan_normal_fd``, ``current_spine_angle_deg_fd``,
+            ``fan_tilt_deg_fd``: as without ``_fd``, from ``jacobian_fd``.  In a
+            smooth field their error is of second order in the grid spacing.
             ``fan_margin`` (N,): distance of the fan from the radial/spiral
             limit, over ||J||_F; positive for a radial fan, negative for a
             spiral one, NaN without a fan.
@@ -2989,10 +3002,20 @@ def find_magnetic_nulls(
             ``j_parallel`` (arbitrary sign; use abs), ``j_perp``: components
             of curl B along and across the spine; ``j_parallel_ratio``,
             ``j_perp_ratio``: same divided by |curl B|;
-            ``current_spine_angle_deg``: angle between curl B and the spine
-            axis, 0 (spine current) to 90 (fan current) degrees.
+            ``current_spine_angle_deg``: acute angle between curl B and the
+            spine axis, 0 (current along the spine) to 90 (current
+            perpendicular to the spine, which is not in the fan plane if the
+            fan is tilted) degrees.  Axial current does not make a null
+            spiral.  The trilinear curl has a first-order error, so the angle
+            is meaningless where ``current_ratio`` is within about twice
+            ``current_ratio_err``; ``current_spine_angle_deg_fd`` is then the
+            one to use.
+            ``fan_tilt_deg``: angle between the spine and the fan normal, 0 for
+            a fan perpendicular to the spine.
             ``fan_is_perpendicular``: True for potential nulls or when
-            ``j_perp_ratio <= current_tol``; False when unclassified.
+            ``j_perp_ratio <= current_tol``; False when unclassified.  With the
+            default ``current_tol`` it is False for practically any sampled
+            field; ``fan_tilt_deg`` is the continuous measure.
 
         Resolution (if ``add_resolution_diagnostics``)
             ``nearest_opposite_index`` (N,) int (-1 if none),
@@ -3262,6 +3285,10 @@ def find_magnetic_nulls(
             jacobian_fd=jac_fd,
             null_type_fd=fd["null_type"],
             curlB_vec_fd=fd["curlB_vec"],
+            spine_vec_fd=fd["spine_vec"],
+            fan_normal_fd=fd["fan_normal"],
+            current_spine_angle_deg_fd=fd["current_spine_angle_deg"],
+            fan_tilt_deg_fd=fd["fan_tilt_deg"],
             current_ratio_fd=fd["current_ratio"],
             current_ratio_err=curl_err,
             jacobian_fd_diff=diff,

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-18
 
 ### Added
 - **Verification of every null** (`certify_depth`, default 12).  After
@@ -27,7 +27,8 @@
 - `n_cells_degree_mismatch`: cells whose Poincaré index differs from the
   summed charge of their nulls.  Their nulls are not `is_verified`.
 - `topology_report` splits unstable types into differing, unknown and near
-  the radial/spiral limit.
+  the radial/spiral limit, and prints the occupied cells with unverified
+  nulls (`n_cells_unverified`) apart from the cells with undecided boxes.
 - `is_singular` (per null), `n_singular` and the parameter `singular_tol`
   (default 1e-6).  They flag nulls whose Jacobian is nearly singular, so that
   charge and type are not reliable; the flag changes nothing else.
@@ -38,6 +39,10 @@
   `n_cells`, `n_cells_poincare_valid` and `n_cells_poincare_disagree`.
 
 ### Fixed
+- A root that the verification proved distinct from the known ones, but that
+  was then dropped as a duplicate (`root_duplicate_q_tol`), left its cell
+  counted as verified.  The cell now counts in `n_cells_uncertified`, also
+  with `poincare_diag=False`.
 - **Search time in field-free cells and sheet nulls.** The verification
   visited 8^`certify_depth` sub-boxes in a cell with B = 0 (hours per cell at
   the default depth) and 4^`certify_depth` near a sheet null (seconds per

@@ -1387,11 +1387,13 @@ def _refine_candidates(
                     Bt,
                     Jt,
                 )
-                if not ok:
-                    continue
-                if not _root_is_new_in_cell(
+                # The verification proved this root distinct from the known
+                # ones: if it cannot be stored as such, the cell is not
+                # verified.
+                if not ok or not _root_is_new_in_cell(
                     base, nroots, qx, qy, qz, null_q, root_duplicate_q_tol
                 ):
+                    cand_unresolved[m] += 1
                     continue
                 if nroots >= max_roots_per_cell:
                     cand_overflow[m] = True
@@ -2453,9 +2455,11 @@ def topology_report(
         ``n_cells`` occupied cells, ``n_cells_poincare_valid`` are comparable:
         those with a null on the cell surface or with det J = 0 are not.
         With ``use="poincare"``, ``charge_ok`` is None unless every occupied
-        cell is comparable.  ``n_cells_uncertified`` and
-        ``n_cells_root_overflow`` are not 0 when the list of nulls may be
-        incomplete.
+        cell is comparable.  ``n_cells_unverified`` counts the occupied cells
+        with a null that is not ``is_verified``, for any reason; the reasons
+        are counted apart, and may overlap: ``n_cells_uncertified`` (boxes
+        undecided by the verification, also in cells left without nulls),
+        ``n_cells_root_overflow`` and ``n_cells_poincare_disagree``.
     """
     use_l = str(use).lower()
     if use_l not in ("detj", "poincare"):
@@ -2498,6 +2502,11 @@ def topology_report(
     n_valid = int(np.count_nonzero(valid))
     agree = p_cell[valid] == q_cell[valid]
 
+    n_unverified = 0
+    if n and "is_verified" in res:
+        bad = ~np.asarray(res["is_verified"], dtype=bool)
+        n_unverified = len(np.unique(np.asarray(res["cell"])[bad], axis=0))
+
     out = {
         "n_nulls": n,
         "n_singular": int(np.count_nonzero(singular)),
@@ -2513,6 +2522,7 @@ def topology_report(
         "n_cells_poincare_valid": n_valid,
         "n_cells_poincare_disagree": int(np.count_nonzero(~agree)),
         "n_cells_uncertified": int(res.get("n_cells_uncertified", 0)),
+        "n_cells_unverified": n_unverified,
         "n_cells_root_overflow": int(res.get("n_cells_root_overflow", 0)),
         "n_cells_zero_field": int(res.get("n_cells_zero_field", 0)),
         "null_type_counts": {
@@ -2593,10 +2603,11 @@ def topology_report(
         if expected_charge is not None:
             print(f"  expected charge:  {expected_charge} (OK: {out['charge_ok']})")
         print("completeness:")
-        unverified = out["n_cells_uncertified"]
+        unverified = out["n_cells_unverified"]
         if res.get("settings", {}).get("certify_depth") == 0:
             unverified = "all (certify_depth=0)"
-        print(f"  cells not verified:         {unverified}")
+        print(f"  occupied cells not verified: {unverified}")
+        print(f"  cells with undecided boxes: {out['n_cells_uncertified']}")
         print(f"  cells with roots discarded: {out['n_cells_root_overflow']}")
         if poincare_computed:
             print(f"  cells whose index differs:  {out['n_cells_poincare_disagree']}")
@@ -2963,9 +2974,12 @@ def find_magnetic_nulls(
             ``type_stable`` (N,) bool: both Jacobians give the same known type
             and the same charge, and for both the fan is farther from the
             radial/spiral limit than ``0.5 * jacobian_fd_diff``.  Where False,
-            the grid does not determine the type.  For nulls closer than one
-            cell to a null of opposite charge (see ``resolution_name``) True
-            does not guarantee the type either.
+            the grid does not determine the type.  True is agreement of two
+            estimates from the same samples, not a proof: both can share an
+            error of order h**2, e.g. near a cell edge, so that a nearly
+            isotropic fan can be classified as spiral by both.  For nulls
+            closer than one cell to a null of opposite charge (see
+            ``resolution_name``) True does not guarantee the type either.
 
         Current and divergence (raw J; curl B, not divided by mu0)
             ``div_residual`` = |tr J| / ||J||_F; ``div_warning`` =

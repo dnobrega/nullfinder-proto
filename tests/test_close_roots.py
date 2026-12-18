@@ -112,3 +112,26 @@ def test_cell_whose_index_disagrees_is_not_verified():
     assert sorted(both["null_charge"]) == [-1, 1]
     assert both["is_verified"].all()
     assert both["n_cells_degree_mismatch"] == 0
+
+
+def close_pair(**kw):
+    """Opposite roots 7e-7 cells apart: one is dropped by root_duplicate_q_tol."""
+    s = 2.0**-22
+
+    def pair(X, Y, Z):
+        return 16 * (X * Z - s * s), -(1 + 16 * Z) * Y, Z - X
+
+    return run(*sample(pair, *UNIT), *UNIT, certify_depth=28, b_tol_rel=1e-16, **kw)
+
+
+def test_dropped_root_leaves_the_cell_unverified_without_poincare():
+    r = close_pair(poincare_diag=False)
+    assert len(r["pos"]) == 1
+    assert r["n_cells_uncertified"] == 1
+    assert not r["is_verified"].any()
+
+
+def test_report_counts_unverified_occupied_cells(capsys):
+    rep = nf.topology_report(close_pair())
+    assert rep["n_cells_unverified"] == 1
+    assert "occupied cells not verified: 1" in capsys.readouterr().out

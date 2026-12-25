@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.0 — 2026-12-25
+
+### Added
+- `periodic_axes` searches the cells between the last and the first node of each
+  periodic axis inside `find_magnetic_nulls`.  Only the two node layers of each
+  seam are copied, not the volume, so its cost is negligible.
+- `periods`: period lengths, for stretched periodic axes.
+- Warning if the field jumps between the last and the first layers of a periodic
+  axis, as when the data cover only a part of the period.
+
+### Removed
+- `pad_periodic`, which copied the whole volume and took longer than the search.
+  Pass the original arrays with `periodic_axes`.
+- Arrays whose last layer repeats the first one are no longer accepted with
+  `periodic_axes`: they raise an error that asks to remove that layer.
+
+Results and run time without periodic axes are unchanged.
+
 ## 0.2.2 — 2026-12-25
 
 ### Fixed

@@ -19,12 +19,11 @@ from .core import (
     RESOLUTION_UNRESOLVED,
     find_magnetic_nulls,
     null_type_name,
-    pad_periodic,
     resolution_flag_name,
     topology_report,
 )
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 __all__ = [
     "NULL_TYPE_A",
@@ -42,7 +41,6 @@ __all__ = [
     "__version__",
     "find_magnetic_nulls",
     "null_type_name",
-    "pad_periodic",
     "resolution_flag_name",
     "topology_report",
 ]

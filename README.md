@@ -56,7 +56,7 @@ report = topology_report(res)
 ```
 
 Every parameter and every key of the result is described in the docstrings:
-`help(find_magnetic_nulls)`, `help(topology_report)` and `help(pad_periodic)`.
+`help(find_magnetic_nulls)` and `help(topology_report)`.
 [`examples/random_field_demo.py`](examples/random_field_demo.py) is a complete run
 on a periodic random field.
 
@@ -67,20 +67,17 @@ on a periodic random field.
   same length unit.
 - **Finite values.** The data are not validated, to avoid an extra pass over the
   volume. Cells with NaN or Inf at a vertex are skipped without a warning.
-- **Periodic axes.** Only cells between existing nodes are searched. Append the
-  missing layer first, and declare the axes so that a null on the seam is listed
-  once and distances use the nearest image:
+- **Periodic axes.** Name them in `periodic_axes` (0 = x, 1 = y, 2 = z). The cells
+  between the last and the first node are then searched too, a null on the seam is
+  listed once and distances use the nearest image:
 
 ```python
-from nullfinder_proto import pad_periodic
-
-padded = pad_periodic(bx, by, bz, x, y, z, axes=(0, 1))
-res = find_magnetic_nulls(*padded, periodic_axes=(0, 1))
+res = find_magnetic_nulls(bx, by, bz, x, y, z, periodic_axes=(0, 1))
 ```
 
-Omit `pad_periodic` if the last layer already repeats the first one, and do not
-use it on an axis where the data are only part of the period. For a stretched
-axis, pass its period: `periods={0: Lx}`.
+The last node must not repeat the first one; if it does, remove that layer. The data
+must cover the whole period: a subdomain is not periodic. For a stretched axis, give
+the period: `periods={0: Lx}`.
 
 ## Before interpreting the results
 
@@ -100,7 +97,7 @@ axis, pass its period: `periods={0: Lx}`.
    volume.
 
 This selects the nulls whose type can be used, for instance, in statistics (for a
-periodic field, use `*padded` and `periodic_axes` as above):
+periodic field, add `periodic_axes`):
 
 ```python
 res = find_magnetic_nulls(bx, by, bz, x, y, z, jacobian_check=True)

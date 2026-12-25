@@ -82,7 +82,6 @@ __all__ = [
     "RESOLUTION_UNRESOLVED",
     "find_magnetic_nulls",
     "null_type_name",
-    "pad_periodic",
     "resolution_flag_name",
     "topology_report",
 ]
@@ -1509,6 +1508,28 @@ def _refine_in_chunks(
     )
 
 
+def _refine_blocks(blocks, cells, chunk_size, parallel, kernel_args):
+    """``_refine_in_chunks`` for each block, with the cell indices of the grid.
+
+    Also returns the block where each root was found.
+    """
+    parts = [
+        _refine_in_chunks(*block[:6], c, chunk_size, parallel, kernel_args)
+        for block, c in zip(blocks, cells, strict=True)
+        if len(c) or block is blocks[0]
+    ]
+    used = [m for m, c in enumerate(cells) if len(c) or m == 0]
+    source = np.repeat(used, [len(part[0]) for part in parts])
+    if len(parts) == 1:
+        return *parts[0], source
+    arrays = [
+        np.concatenate(v) for v in zip(*(part[:6] for part in parts), strict=True)
+    ]
+    arrays[1] = arrays[1] + np.array([block[6] for block in blocks])[source]
+    totals = [sum(v) for v in zip(*(part[6:] for part in parts), strict=True)]
+    return *arrays, *totals, source
+
+
 # ============================================================
 # 6. Duplicate removal
 # ============================================================
@@ -1592,32 +1613,131 @@ def _minimum_image(delta, period):
     return delta
 
 
-def _parse_periodic_axes(periodic_axes, comps, coords):
-    """Validate ``periodic_axes``; return axes, period lengths and cell counts.
+def _period_length(c, ax, periods):
+    """Signed period of axis ``ax``, with nodes ``c``."""
+    step = c[1] - c[0]
+    if ax in periods:
+        # Same sign as the axis direction, so the extended axis stays monotonic.
+        length = abs(float(periods[ax])) * np.sign(step)
+        if not abs(length) > abs(c[-1] - c[0]):
+            raise ValueError(f"the period of axis {ax} must exceed its extent.")
+        return length
+    if not np.allclose(np.diff(c), step, rtol=1e-6, atol=0.0):
+        raise ValueError(
+            f"axis {ax} is not uniform; pass its period length in `periods`."
+        )
+    return c.size * step
 
-    The last node layer of a periodic axis must repeat the first one.  Only a
-    sparse sample of the two layers is compared, so the check costs nothing.
+
+def _check_seam(comps, ax):
+    """Compare the change of the field across the seam with that between nodes.
+
+    Detects the two usual mistakes: a last node layer that repeats the first one
+    and data that cover only a part of the period.  It reads a sparse sample of
+    four layers, so it costs nothing.
+    """
+    sel = tuple(
+        slice(None, None, max(1, n // 16))
+        for i, n in enumerate(comps[0].shape)
+        if i != ax
+    )
+    seam = inner = 0.0
+    for a in comps:
+        layers = np.moveaxis(a, ax, 0)
+        first, second, before, last = (
+            layers[m][sel].astype(float) for m in (0, 1, -2, -1)
+        )
+        seam += np.sum((first - last) ** 2)
+        inner += max(np.sum((second - first) ** 2), np.sum((last - before) ** 2))
+    if seam < 1.0e-6 * inner:
+        raise ValueError(
+            f"periodic_axes: the last node layer of axis {ax} repeats the first "
+            "one; remove it from the field and the coordinates."
+        )
+    if seam > 100.0 * inner:
+        warnings.warn(
+            f"periodic_axes: the field jumps between the last and the first node "
+            f"layers of axis {ax}, more than 10 times the difference between "
+            "neighbouring layers.  If the data cover only a part of the period, "
+            "the axis is not periodic and the nulls between both layers are "
+            "spurious.",
+            RuntimeWarning,
+            stacklevel=4,
+        )
+
+
+def _parse_periodic_axes(periodic_axes, periods, comps, coords):
+    """Validate the periodic axes.
+
+    Returns the axes, the period lengths and numbers of cells (0 for the other
+    axes) and the coordinates, with the image of the first node appended to those
+    of the periodic axes.
     """
     axes = tuple(sorted({int(a) for a in periodic_axes}))
     if any(a not in (0, 1, 2) for a in axes):
         raise ValueError("periodic_axes must contain only 0, 1 or 2.")
+    periods = dict(periods or {})
+    if not set(periods) <= set(axes):
+        raise ValueError("periods has axes that are not in periodic_axes.")
     length = np.zeros(3)
     cells = np.zeros(3, dtype=int)
-    sample = tuple(slice(None, None, max(1, n // 16)) for n in comps[0].shape)
-    scale = max(np.max(np.abs(a[sample])) for a in comps) if axes else 0.0
+    coords = list(coords)
     for ax in axes:
+        _check_seam(comps, ax)
+        c = coords[ax]
+        signed = _period_length(c, ax, periods)
+        coords[ax] = np.append(c, c[0] + signed)
+        length[ax] = abs(signed)
+        cells[ax] = c.size
+    return axes, length, cells, coords
+
+
+@njit(parallel=True, cache=NUMBA_CACHE, fastmath=FASTMATH)
+def _gather(a, out, ix, iy, iz, c_layout):
+    """out[i, j, k] = a[ix[i], iy[j], iz[k]], in the memory order of ``a``."""
+    if c_layout:
+        for i in prange(ix.size):
+            for j in range(iy.size):
+                for k in range(iz.size):
+                    out[i, j, k] = a[ix[i], iy[j], iz[k]]
+    else:
+        for k in prange(iz.size):
+            for j in range(iy.size):
+                for i in range(ix.size):
+                    out[i, j, k] = a[ix[i], iy[j], iz[k]]
+
+
+def _seam_blocks(comps, coords, axes):
+    """Blocks of one cell of thickness that close the periodic axes.
+
+    For each axis, the block holds its last and first node layers.  With the
+    cells of the original grid, the blocks cover each cell of the period once:
+    the block of an axis includes the seam cells of the later axes, but not
+    those of the earlier ones.  Only these layers are copied.
+
+    ``coords`` are the extended coordinates.  Yields the three components, the
+    coordinates of the block and the offset of its cell indices.
+    """
+    c_layout = _is_c_layout(comps[0])
+    shape = comps[0].shape
+    for ax in axes:
+        nodes, sub, offset = [], [], np.zeros(3, dtype=INDEX_DTYPE)
+        for b, n in enumerate(shape):
+            if b == ax:
+                idx = np.array([n - 1, n])
+                offset[b] = n - 1
+            else:
+                idx = np.arange(n + (b in axes and b > ax))
+            sub.append(coords[b][idx])
+            nodes.append(idx % n)
+        block = []
         for a in comps:
-            layers = np.moveaxis(a, ax, 0)
-            sel = tuple(v for i, v in enumerate(sample) if i != ax)
-            diff = layers[0][sel].astype(float) - layers[-1][sel]
-            if np.any(np.abs(diff) > 1.0e-3 * scale):
-                raise ValueError(
-                    f"periodic_axes: the last node layer of axis {ax} does not "
-                    "repeat the first one; use pad_periodic first."
-                )
-        length[ax] = abs(coords[ax][-1] - coords[ax][0])
-        cells[ax] = coords[ax].size - 1
-    return axes, length, cells
+            out = np.empty(
+                [v.size for v in nodes], dtype=a.dtype, order="C" if c_layout else "F"
+            )
+            _gather(a, out, *nodes, c_layout)
+            block.append(out)
+        yield (*block, *sub, offset)
 
 
 # Two roots are the same null if they are closer than the larger of these two:
@@ -1909,11 +2029,15 @@ def _cell_groups(cell):
     return np.flatnonzero(first), np.cumsum(first) - 1
 
 
-def _poincare_per_null(bx, by, bz, x, y, z, cell, first, inv, max_depth, cos_tol):
+def _poincare_per_null(blocks, source, cell, first, inv, max_depth, cos_tol):
     """Poincare index of the cell of each null, computed once per cell."""
-    pidx = _compute_poincare_for_cells(
-        bx, by, bz, x, y, z, np.ascontiguousarray(cell[first]), max_depth, cos_tol
-    )
+    pidx = np.empty(len(first), dtype=np.int32)
+    for m in np.unique(source):
+        sel = source[first] == m
+        cells = np.ascontiguousarray(cell[first][sel] - blocks[m][6])
+        pidx[sel] = _compute_poincare_for_cells(
+            *blocks[m][:6], cells, max_depth, cos_tol
+        )
     return pidx[inv]
 
 
@@ -2186,9 +2310,11 @@ def _finite_difference_jacobian(bx, by, bz, x, y, z, cell, q, periodic):
 
     Differences at the eight vertices of the cell, interpolated trilinearly to
     the null.  The error is of second order in the grid spacing, against first
-    order for the derivatives of the trilinear interpolant.
+    order for the derivatives of the trilinear interpolant.  The coordinates of
+    a periodic axis include the image of the first node; the field need not.
     """
     n = cell.shape[0]
+    n0, n1, n2 = bx.shape
     jac = np.empty((n, 3, 3), dtype=WORK_DTYPE)
     for m in prange(n):
         idx = np.empty((3, 4), dtype=np.int64)
@@ -2214,6 +2340,8 @@ def _finite_difference_jacobian(bx, by, bz, x, y, z, cell, q, periodic):
                             i, j, k = nc, idx[1, a], nb
                         else:
                             i, j, k = nb, nc, idx[2, a]
+                        # The image of the first node of a periodic axis.
+                        i, j, k = i % n0, j % n1, k % n2
                         s0 += wt * bx[i, j, k]
                         s1 += wt * by[i, j, k]
                         s2 += wt * bz[i, j, k]
@@ -2719,74 +2847,6 @@ def topology_report(
     return out
 
 
-def pad_periodic(bx, by, bz, x, y, z, axes=(0, 1), periods=None):
-    """Append one periodic image layer along each axis in ``axes``.
-
-    The null finder only scans cells between existing nodes, so the seam cells
-    joining the last and the first node of a periodic axis are skipped.  Pad
-    with this helper before calling :func:`find_magnetic_nulls` to include them.
-
-    Parameters
-    ----------
-    bx, by, bz : ndarray, shape (nx, ny, nz)
-    x, y, z : 1D ndarray
-    axes : iterable of int
-        Periodic axes (0 = x, 1 = y, 2 = z).  Default: x and y.
-    periods : dict, optional
-        ``{axis: L}`` period lengths.  If an axis is missing, the grid along it
-        must be uniform and ``L = n * (c[1] - c[0])`` is used.
-
-    Returns
-    -------
-    bx, by, bz, x, y, z : padded copies.
-
-    Notes
-    -----
-    Nulls found in seam cells have coordinates between ``c[-1]`` and
-    ``c[0] + L``, i.e. a valid periodic image.  Wrap them with
-    ``(pos - c[0]) % L + c[0]`` if needed.  Pass ``periodic_axes=axes`` to
-    :func:`find_magnetic_nulls` too.  Otherwise a null on the node plane
-    ``c[0]`` is reported twice (at ``c[0]`` and ``c[0] + L``), and distances
-    between nulls ignore the periodicity.
-    """
-    comps = [np.asarray(bx), np.asarray(by), np.asarray(bz)]
-    coords = [
-        np.asarray(x, dtype=float),
-        np.asarray(y, dtype=float),
-        np.asarray(z, dtype=float),
-    ]
-    periods = dict(periods or {})
-    order = "C" if _is_c_layout(comps[0]) else "F"
-    axes = sorted({int(a) for a in axes})
-    for ax in axes:
-        if ax not in (0, 1, 2):
-            raise ValueError("axes must contain only 0, 1 or 2.")
-        c = coords[ax]
-        if ax in periods:
-            # Same sign as the axis direction, so the padded axis stays monotonic.
-            L = abs(float(periods[ax])) * np.sign(c[1] - c[0])
-        else:
-            step = c[1] - c[0]
-            if not np.allclose(np.diff(c), step, rtol=1e-6, atol=0.0):
-                raise ValueError(
-                    f"axis {ax} is not uniform; pass its period length in `periods`."
-                )
-            L = c.size * step
-        coords[ax] = np.append(c, c[0] + L)
-
-    def pad(a):
-        # One allocation and one copy, in the memory order of the input.
-        shape = [n + (ax in axes) for ax, n in enumerate(a.shape)]
-        out = np.empty(shape, dtype=a.dtype, order=order)
-        out[tuple(slice(n) for n in a.shape)] = a
-        for ax in axes:
-            layers = np.moveaxis(out, ax, 0)
-            layers[-1] = layers[0]
-        return out
-
-    return *(pad(a) for a in comps), *coords
-
-
 # ============================================================
 # 11. Public API
 # ============================================================
@@ -2822,6 +2882,7 @@ def find_magnetic_nulls(
     singular_tol=1.0e-6,
     jacobian_check=False,
     periodic_axes=(),
+    periods=None,
     field_dtype=None,
     max_roots_per_cell=8,
     root_duplicate_q_tol=1.0e-6,
@@ -2926,10 +2987,14 @@ def find_magnetic_nulls(
         nodes around it, and compare the null types (see Returns).  Off by
         default.  It costs a few reads per null, not a pass over the data.
     periodic_axes : iterable of int
-        Axes (0 = x, 1 = y, 2 = z) whose last node layer is the periodic image
-        of the first one, as returned by :func:`pad_periodic`.  A null on that
-        layer is then listed once, and distances between nulls are to the
-        nearest image.  Default: none.
+        Periodic axes (0 = x, 1 = y, 2 = z).  Default: none.  The cells between
+        the last and the first node of these axes are also searched, a null on
+        the seam is listed once, and distances between nulls are to the nearest
+        image.  The last node must not repeat the first one, and the data must
+        cover the whole period.
+    periods : dict, optional
+        ``{axis: L}`` period lengths.  Required for non-uniform periodic axes;
+        for uniform ones, ``L = n * (c[1] - c[0])`` by default.
     field_dtype : numpy dtype or None
         Force the working field dtype.  None keeps the common input dtype
         (float32 stays float32).  Newton always works in float64.
@@ -2969,7 +3034,9 @@ def find_magnetic_nulls(
             ``pos`` (N, 3) float: null positions (x, y, z).
             ``cell`` (N, 3) int64: lower-corner indices (i, j, k) of the cell.
             ``q`` (N, 3) float: normalised position in the cell, in [0, 1]^3;
-            ``pos[:, 0] = x[i] + q[:, 0] * (x[i+1] - x[i])`` etc.
+            ``pos[:, 0] = x[i] + q[:, 0] * (x[i+1] - x[i])`` etc.  In a seam cell
+            of a periodic axis with n nodes, i = n - 1 and x[i+1] is
+            ``x[0] + L``, so ``pos`` can lie between ``x[-1]`` and ``x[0] + L``.
             ``bnorm`` (N,) float: |B| of the interpolant at ``pos``.
 
         Jacobian and charge
@@ -3108,8 +3175,6 @@ def find_magnetic_nulls(
       not located: Newton cannot converge to a non-isolated root.  Isolated
       points of them can still be returned, when a start falls on the line or
       rounding makes the root isolated; they are flagged in ``is_singular``.
-    * Periodic seam cells are not scanned; use :func:`pad_periodic` together
-      with ``periodic_axes``.
     * Field values are not validated, so that the routine never pays for an
       extra pass over the data.  Candidate cells with a NaN or infinite
       vertex are skipped before Newton, so non-finite values never produce a
@@ -3184,28 +3249,45 @@ def find_magnetic_nulls(
             f"Coordinate sizes must match bx.shape={bx.shape}: "
             f"x.size={x.size}, y.size={y.size}, z.size={z.size}."
         )
-    periodic_axes, period, period_cells = _parse_periodic_axes(
-        periodic_axes, (bx, by, bz), (x, y, z)
+    periodic_axes, period, period_cells, extended = _parse_periodic_axes(
+        periodic_axes, periods, (bx, by, bz), (x, y, z)
     )
+    # The grid, plus a thin block with the seam cells of each periodic axis.
+    blocks = [(bx, by, bz, x, y, z, np.zeros(3, dtype=INDEX_DTYPE))]
+    blocks += _seam_blocks((bx, by, bz), extended, periodic_axes)
+    x, y, z = extended
     t_prep = time.perf_counter() - t_start
 
     # --- candidates and exclusion ------------------------------------------
     t0 = time.perf_counter()
-    candidates, counts = _get_candidate_cells(bx, by, bz)
+    found = [_get_candidate_cells(*block[:3]) for block in blocks]
+    candidates, counts = found[0]
+    if len(blocks) > 1:
+        candidates = np.concatenate(
+            [c + block[6] for (c, _), block in zip(found, blocks, strict=True)]
+        )
+        candidates = candidates[np.lexsort(candidates.T)]
+        counts = np.bincount(candidates[:, 2], minlength=z.size - 1)
     t_candidates = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    if exclusion_depth > 0 and len(candidates):
-        keep = _exclusion_filter(
-            bx, by, bz, candidates, exclusion_depth, float(b_tol), float(b_tol_rel)
-        )
-        refine_cells = np.ascontiguousarray(candidates[keep])
-    else:
-        refine_cells = candidates
+    refine_cells = [c for c, _ in found]
+    if exclusion_depth > 0:
+        for m, block in enumerate(blocks):
+            if len(refine_cells[m]):
+                keep = _exclusion_filter(
+                    *block[:3],
+                    refine_cells[m],
+                    exclusion_depth,
+                    float(b_tol),
+                    float(b_tol_rel),
+                )
+                refine_cells[m] = np.ascontiguousarray(refine_cells[m][keep])
+    n_refined = sum(len(c) for c in refine_cells)
     t_exclusion = time.perf_counter() - t0
 
     # --- Newton ------------------------------------------------------------
-    n_start_slots = len(refine_cells) * NEWTON_STARTS_PER_CANDIDATE
+    n_start_slots = n_refined * NEWTON_STARTS_PER_CANDIDATE
     do_parallel = _choose_parallel(
         refine_parallel, n_start_slots, int(parallel_threshold)
     )
@@ -3235,9 +3317,8 @@ def find_magnetic_nulls(
         n_overflow,
         n_uncertified,
         n_zero,
-    ) = _refine_in_chunks(
-        bx, by, bz, x, y, z, refine_cells, chunk_size, do_parallel, kernel_args
-    )
+        block_of_null,
+    ) = _refine_blocks(blocks, refine_cells, chunk_size, do_parallel, kernel_args)
     t_refine = time.perf_counter() - t0
     n_roots_before_dedup = len(pos)
     if n_overflow:
@@ -3275,7 +3356,7 @@ def find_magnetic_nulls(
         if len(keep) < len(pos):
             pos, cell, q, bnorm, jac = (v[keep] for v in (pos, cell, q, bnorm, jac))
             detJ, null_charge, rcond = (v[keep] for v in (detJ, null_charge, rcond))
-            verified = verified[keep]
+            verified, block_of_null = verified[keep], block_of_null[keep]
     n_dup = n_roots_before_dedup - len(pos)
     singular = ~(rcond > float(singular_tol))
     t_dedup = time.perf_counter() - t0
@@ -3286,7 +3367,7 @@ def find_magnetic_nulls(
     if poincare_diag and len(cell):
         cos_tol = math.cos(math.radians(float(poincare_max_angle_deg)))
         pidx = _poincare_per_null(
-            bx, by, bz, x, y, z, cell, first, inv, poincare_max_depth, cos_tol
+            blocks, block_of_null, cell, first, inv, poincare_max_depth, cos_tol
         )
         # A cell whose index differs from the charge of its nulls has lost a
         # root or holds a spurious one.
@@ -3363,10 +3444,10 @@ def find_magnetic_nulls(
         "candidates": candidates,
         "counts": counts,
         "n_candidates": len(candidates),
-        "n_candidates_excluded": int(len(candidates) - len(refine_cells)),
-        "n_candidates_refined": len(refine_cells),
+        "n_candidates_excluded": int(len(candidates) - n_refined),
+        "n_candidates_refined": n_refined,
         "n_candidates_with_success": int(n_with_root),
-        "n_candidates_failed": int(len(refine_cells) - n_with_root),
+        "n_candidates_failed": int(n_refined - n_with_root),
         "n_newton_attempts": int(n_attempts),
         "n_roots_before_dedup": int(n_roots_before_dedup),
         "n_duplicates_removed": int(n_dup),

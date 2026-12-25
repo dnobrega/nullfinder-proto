@@ -215,8 +215,8 @@ def axial_current(w, n):
             1 - e * (np.cos(X) + 0.6 * np.cos(Y)),
         )
 
-    P = nf.pad_periodic(*sample(field, x, y, z), x, y, z, axes=(0, 1))
-    r = run(*P, periodic_axes=(0, 1), jacobian_check=True)
+    B = sample(field, x, y, z)
+    r = run(*B, x, y, z, periodic_axes=(0, 1), jacobian_check=True)
     assert len(r["pos"]) == 2
     return r, np.argmax(r["pos"][:, 2])
 

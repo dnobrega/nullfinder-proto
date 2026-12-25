@@ -81,24 +81,11 @@ def test_isolated_null():
     assert r["nearest_opposite_index"][0] == -1
 
 
-def test_pad_periodic_closes_the_charge():
+def test_periodic_axes_close_the_charge():
     B, x = random_solenoidal(n=32, seed=3)
-    unpadded = run(*B, x, x, x)
-    Bp = nf.pad_periodic(*B, x, x, x, axes=(0, 1, 2))
-    r = run(*Bp)
+    r = run(*B, x, x, x, periodic_axes=(0, 1, 2))
     assert r["total_charge"] == 0
-    assert len(r["pos"]) >= len(unpadded["pos"])
-    assert Bp[3].size == 33
-    assert Bp[3][-1] == 32.0
-
-
-def test_pad_periodic_rejects_nonuniform_axis():
-    x = np.array([0.0, 1.0, 3.0, 4.0])
-    b = np.zeros((4, 4, 4))
-    with pytest.raises(ValueError, match="not uniform"):
-        nf.pad_periodic(b, b, b, x, x, x, axes=(0,))
-    out = nf.pad_periodic(b, b, b, x, x, x, axes=(0,), periods={0: 5.0})
-    assert out[3][-1] == 5.0
+    assert len(r["pos"]) > len(run(*B, x, x, x)["pos"])
 
 
 def _schema(r):

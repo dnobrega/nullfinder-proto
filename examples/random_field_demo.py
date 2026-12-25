@@ -10,7 +10,6 @@ import numpy as np
 from nullfinder_proto import (
     find_magnetic_nulls,
     null_type_name,
-    pad_periodic,
     topology_report,
 )
 
@@ -35,9 +34,10 @@ if __name__ == "__main__":
     bx, by, bz = random_solenoidal(n)
     x = y = z = np.arange(n, dtype=float)
 
-    # The field is periodic in all three directions: pad to scan the seam cells.
-    padded = pad_periodic(bx, by, bz, x, y, z, axes=(0, 1, 2))
-    res = find_magnetic_nulls(*padded, periodic_axes=(0, 1, 2), jacobian_check=True)
+    # The field is periodic in all three directions.
+    res = find_magnetic_nulls(
+        bx, by, bz, x, y, z, periodic_axes=(0, 1, 2), jacobian_check=True
+    )
 
     print()
     rep = topology_report(res, expected_charge=0)  # closed domain -> total charge 0

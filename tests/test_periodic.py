@@ -4,7 +4,7 @@ import warnings
 
 import numpy as np
 import pytest
-from conftest import random_solenoidal, run
+from conftest import random_solenoidal, run, sample
 
 import nullfinder_proto as nf
 
@@ -214,6 +214,30 @@ def test_rejects_a_last_layer_that_repeats_the_first_one(dtype):
     assert r["settings"]["period_cells"] == (256, 0, 0)
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("offset", [0.5, 0.5000001, 0.50001, 0.501, 1.5])
+@pytest.mark.parametrize("periods", [None, {0: 2 * np.pi}])
+def test_accepts_a_field_symmetric_about_the_seam(dtype, offset, periods):
+    # The nodes are distinct, but the first and last layers are (almost) equal.
+    x = (np.arange(16) + offset) * 2 * np.pi / 16
+    g = (x, np.array([-0.37, 0.63]), np.array([-0.43, 0.57]))
+    B = sample(lambda X, Y, Z: (Y, Z, np.cos(X) - 0.25), *g, dtype=dtype)
+    r = run(*B, *g, periodic_axes=(0,), periods=periods)
+    assert sorted(r["null_charge"]) == [-1, 1]
+    assert r["is_verified"].all()
+    assert r["settings"]["periods"][0] == pytest.approx(2 * np.pi)
+
+
+@pytest.mark.parametrize("n", [16, 512, 4096])
+def test_uniform_axis_in_single_precision(n):
+    x = np.linspace(0, 2 * np.pi, n, endpoint=False, dtype=np.float32)
+    g = (x, np.array([-0.37, 0.63]), np.array([-0.43, 0.57]))
+    B = sample(lambda X, Y, Z: (Y, Z, np.cos(X) - 0.25), *g, dtype=np.float32)
+    r = run(*B, *g, periodic_axes=(0,))
+    assert len(r["pos"]) == 2
+    assert r["settings"]["periods"][0] == pytest.approx(2 * np.pi, rel=1e-6)
+
+
 def test_weak_periodic_component_on_a_strong_uniform_field():
     # Neighbouring layers are almost equal compared with the uniform component.
     n = 256
@@ -244,3 +268,7 @@ def test_rejects_bad_axes_and_periods():
         run(*B, x, x, x, periodic_axes=(0,), periods={1: 16.0})
     with pytest.raises(ValueError, match="exceed"):
         run(*B, x, x, x, periodic_axes=(0,), periods={0: 12.0})
+    with pytest.raises(ValueError, match="finite"):
+        run(*B, x, x, x, periodic_axes=(0,), periods={0: np.inf})
+    with pytest.raises(TypeError):
+        run(*B, x, x, x, periodic_axes=(0.9,))

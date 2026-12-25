@@ -93,8 +93,8 @@ the period: `periods={0: Lx}`.
    differences.
 4. **So does the current.** The interpolant adds a spurious current: do not
    interpret its direction where `current_ratio <= 2 * current_ratio_err`.
-5. **The total charge is zero only in a fully periodic domain**, not in an open
-   volume.
+5. **The total charge must be zero only in a fully periodic domain.** In an open
+   volume it can have any value.
 
 This selects the nulls whose type can be used, for instance, in statistics (for a
 periodic field, add `periodic_axes`):
@@ -105,8 +105,9 @@ separated = np.isin(res["resolution_name"], ["resolved", "isolated"])
 reliable = res["is_verified"] & ~res["is_singular"] & res["type_stable"] & separated
 ```
 
-The remaining nulls exist, but their type is undetermined: count them too when
-giving fractions of each type.
+The other nulls belong to the interpolated field too, but their type is not
+determined, or they may be an effect of the resolution (`unresolved`) or of a
+degenerate field (`is_singular`). Count them too when giving fractions of each type.
 
 **[Reading the diagnostics](docs/diagnostics.md)** explains each of these
 quantities and how to read `topology_report`.

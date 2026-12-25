@@ -37,7 +37,7 @@ the benchmark uses the latter value. The constant in `B_y` is `√30/7`, not
 The trilinear types depend on where each null falls inside its cell, so they do
 not improve monotonically with resolution.
 
-These values are the same with and without the verification step, and no
+These values are the same with and without the verification step. With it, no
 cell is left unverified at any resolution. At 20³, three known nulls have no
 counterpart within the tolerance and one detection is unmatched: since all the
 cells are verified, the interpolant has no null within that distance of the three,

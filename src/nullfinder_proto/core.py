@@ -59,6 +59,7 @@ References
 """
 
 import math
+import operator
 import time
 import warnings
 
@@ -1615,41 +1616,53 @@ def _minimum_image(delta, period):
 
 def _period_length(c, ax, periods):
     """Signed period of axis ``ax``, with nodes ``c``."""
-    step = c[1] - c[0]
+    extent = c[-1] - c[0]
     if ax in periods:
+        length = abs(float(periods[ax]))
+        if not abs(extent) < length < np.inf:
+            raise ValueError(
+                f"the period of axis {ax} must be finite and exceed its extent."
+            )
         # Same sign as the axis direction, so the extended axis stays monotonic.
-        length = abs(float(periods[ax])) * np.sign(step)
-        if not abs(length) > abs(c[-1] - c[0]):
-            raise ValueError(f"the period of axis {ax} must exceed its extent.")
-        return length
-    if not np.allclose(np.diff(c), step, rtol=1e-6, atol=0.0):
+        return length * np.sign(extent)
+    step = extent / (c.size - 1)
+    # Coordinates are often stored in single precision.
+    rounding = 2.0 * np.finfo(np.float32).eps * np.max(np.abs(c))
+    if not np.allclose(np.diff(c), step, rtol=1e-6, atol=rounding):
         raise ValueError(
             f"axis {ax} is not uniform; pass its period length in `periods`."
         )
     return c.size * step
 
 
-def _check_seam(comps, ax):
+def _check_seam(comps, ax, periods):
     """Compare the change of the field across the seam with that between nodes.
 
     Detects the two usual mistakes: a last node layer that repeats the first one
     and data that cover only a part of the period.  It reads a sparse sample of
     four layers, so it costs nothing.
+
+    The first and last layers are also equal in a valid grid if the field is
+    symmetric about the seam.  Then the second layer equals the last but one as
+    well, and there is no error.  Nor is there if the period is given: it is
+    larger than the extent of the nodes, so none is repeated.
     """
     sel = tuple(
         slice(None, None, max(1, n // 16))
         for i, n in enumerate(comps[0].shape)
         if i != ax
     )
-    seam = inner = 0.0
+    seam = inner = mirror = 0.0
     for a in comps:
         layers = np.moveaxis(a, ax, 0)
         first, second, before, last = (
             layers[m][sel].astype(float) for m in (0, 1, -2, -1)
         )
         seam += np.sum((first - last) ** 2)
+        mirror += np.sum((second - before) ** 2)
         inner += max(np.sum((second - first) ** 2), np.sum((last - before) ** 2))
-    if seam < 1.0e-6 * inner:
+    repeated = seam < 1.0e-6 * mirror and mirror > 1.0e-6 * inner
+    if repeated and ax not in periods:
         raise ValueError(
             f"periodic_axes: the last node layer of axis {ax} repeats the first "
             "one; remove it from the field and the coordinates."
@@ -1673,7 +1686,7 @@ def _parse_periodic_axes(periodic_axes, periods, comps, coords):
     axes) and the coordinates, with the image of the first node appended to those
     of the periodic axes.
     """
-    axes = tuple(sorted({int(a) for a in periodic_axes}))
+    axes = tuple(sorted({operator.index(a) for a in periodic_axes}))
     if any(a not in (0, 1, 2) for a in axes):
         raise ValueError("periodic_axes must contain only 0, 1 or 2.")
     periods = dict(periods or {})
@@ -1683,7 +1696,7 @@ def _parse_periodic_axes(periodic_axes, periods, comps, coords):
     cells = np.zeros(3, dtype=int)
     coords = list(coords)
     for ax in axes:
-        _check_seam(comps, ax)
+        _check_seam(comps, ax, periods)
         c = coords[ax]
         signed = _period_length(c, ax, periods)
         coords[ax] = np.append(c, c[0] + signed)
@@ -2994,7 +3007,7 @@ def find_magnetic_nulls(
         cover the whole period.
     periods : dict, optional
         ``{axis: L}`` period lengths.  Required for non-uniform periodic axes;
-        for uniform ones, ``L = n * (c[1] - c[0])`` by default.
+        for uniform ones, n times the node spacing by default.
     field_dtype : numpy dtype or None
         Force the working field dtype.  None keeps the common input dtype
         (float32 stays float32).  Newton always works in float64.

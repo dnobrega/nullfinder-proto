@@ -72,12 +72,13 @@ charge only where it is possible: cells with a null on their surface or with
 |---|---|
 | `poincare` = 99 | B = 0 at a sampled point of the surface |
 | `poincare` = −99 | Not computed (`poincare_diag=False`) |
-| `poincare_agreement` = NaN | No cell can be compared |
-| `charge_ok` = None | With `use="poincare"`, some cell cannot be compared |
+| `poincare_agreement` = NaN | No cell can be compared. The key is missing if the index was not computed |
+| `charge_ok` = None | With `use="poincare"`, some cell cannot be compared. The key is missing without `expected_charge` |
 
 `expected_charge` compares the total charge with a prediction. It is 0 for a fully
-periodic domain with all its nulls isolated. In an open volume it is the degree of the field over
-its boundary, which need not vanish.
+periodic domain with all its nulls isolated. In an open volume without nulls on its
+boundary, it is the degree of the field over that boundary, which can have any value,
+also 0.
 
 ## Is the type reliable?
 
@@ -155,6 +156,10 @@ anisotropic grid need not be the closest one in physical units.
 | `unresolved` | < 0.5 cells: the pair may be an artefact of the sampling |
 | `isolated` | There is no null of opposite charge |
 | `degenerate` | The null has charge 0 |
+
+Two nulls of opposite charge at zero distance, on a face shared by two cells, are a
+single degenerate null of the field, where a component touches zero without changing
+sign: each cell sees one of its sides.
 
 The links listed by the report are not disjoint pairs: several nulls can have the same
 nearest neighbour. `snapshot_resolution` is the status of the worst link.

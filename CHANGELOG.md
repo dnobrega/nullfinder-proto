@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1 — 2026-12-25
+
+### Fixed
+- `periodic_axes` rejected valid grids if the field is symmetric about the seam,
+  because the last node layer is then equal to the first one.  The check for a
+  repeated layer now also compares the layers next to them, and is skipped if
+  `periods` gives the period.
+- Uniform periodic axes stored in float32 were rejected as non-uniform because of
+  rounding.
+- An infinite period, or a non-integer axis such as 0.9, was accepted.
+- Documentation: total charge of an open volume, nulls left out by the
+  selection of reliable types, keys missing from the report, and pairs of
+  opposite charge at zero distance.
+
 ## 0.3.0 — 2026-12-25
 
 ### Added

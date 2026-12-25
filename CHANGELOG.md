@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.2 — 2026-12-25
+
+### Fixed
+- `type_stable` also requires the charge to be the one of the type (+1 for
+  A/As, −1 for B/Bs).  With `classify_traceless=True` and a large divergence,
+  a null could be of type B with charge +1 and still be marked as stable.
+  `topology_report` counts these nulls in `n_type_differ`.
+- Documentation of `current_spine_angle_deg`: a current perpendicular to the
+  spine can lie in the plane of a tilted fan or out of it.  README and
+  docstring said that it is always out of it.
+- README: the example that selects reliable types did not run after the
+  previous ones, because it needs `jacobian_check=True`; the option of the
+  notebook for Chiti's finder is `CHITI_PATH`; the verification is described
+  with its limits.  The first example is now complete.
+
+### Changed
+- Docstring of `topology_report`: all parameters and the split of the unstable
+  types.
+- Benchmark notebook: add 64³ and the types from the finite-difference
+  Jacobian, so that it reproduces the validation table.
+- Remove from the README two figures without a reproducible recipe (an example
+  of the angle of a weak current and the coverage of `current_ratio_err`).
+
+### Tests
+- The Python examples of the documentation are run in order, and its relative
+  links are checked.
+
 ## 0.2.1 — 2026-12-18
 
 ### Added

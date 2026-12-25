@@ -284,3 +284,24 @@ def test_axial_current_can_be_radial():
     r = linear(np.array([[-0.625, -0.01, 0], [0.01, -0.375, 0], [0, 0, 1]]))
     assert r["null_type"][0] == nf.NULL_TYPE_A
     np.testing.assert_allclose(r["current_spine_angle_deg"], 0.0, atol=1e-10)
+
+
+def test_type_that_contradicts_the_charge_is_not_stable():
+    # Not solenoidal: three positive eigenvalues, so no type and charge +1.
+    # Without the trace the spectrum is the one of a B null, of charge -1.
+    x = np.linspace(-1, 1, 8)
+    b = sample(lambda X, Y, Z: (X, 3 * Y, 4 * Z), x, x, x)
+    r = run(*b, x, x, x, jacobian_check=True, classify_traceless=True)
+    assert r["null_type"][0] == r["null_type_fd"][0] == nf.NULL_TYPE_B
+    assert r["null_charge"][0] == 1
+    assert not r["type_stable"][0]
+    rep = nf.topology_report(r, verbose=False)
+    assert rep["n_type_unstable"] == rep["n_type_differ"] == 1
+
+
+def test_current_perpendicular_to_the_spine_can_lie_in_a_tilted_fan():
+    r = linear(np.array([[4.0, 0, 0], [0, 0.25, 0], [6, 0, -4.25]]))
+    np.testing.assert_allclose(r["current_spine_angle_deg"], 90.0, atol=1e-10)
+    assert r["fan_tilt_deg"][0] > 30
+    c, n = r["curlB_vec"][0], r["fan_normal"][0]
+    np.testing.assert_allclose(c @ n / np.linalg.norm(c), 0.0, atol=1e-12)

@@ -1945,6 +1945,17 @@ def _unit_rows(v):
     return out
 
 
+def _type_matches_charge(null_type, charge):
+    """True where the charge is the one of the type: +1 for A/As, -1 for B/Bs.
+
+    With ``classify_traceless`` the type comes from another matrix than the
+    charge, and a large divergence can make them contradict each other.
+    """
+    t = np.asarray(null_type)
+    expected = np.where((t == NULL_TYPE_A) | (t == NULL_TYPE_AS), 1, -1)
+    return (t != NULL_TYPE_UNKNOWN) & (charge == expected)
+
+
 def _empty_classification(N):
     return {
         "null_type": np.full(N, NULL_TYPE_UNKNOWN, dtype=np.int8),
@@ -2449,10 +2460,28 @@ def topology_report(
     res : dict
         Output of :func:`find_magnetic_nulls`.
     expected_charge : int, optional
-        If given, compare it with the measured total charge.
+        If given, compare it with the measured total charge (``charge_ok``).
+        Use it only with an independent prediction: 0 for a fully periodic
+        domain, but not for an open volume, whose charge need not vanish.
     use : {"detJ", "poincare"}
         Which charge measure ``expected_charge`` is compared with.  The
         Poincare sum is a cell-level diagnostic, not an exact verification.
+    verbose : bool
+        Print the summary and the tables requested below.  With False the
+        function only returns the dictionary.
+    show_resolution : bool
+        Print the pair-resolution block, if ``res`` has these diagnostics.
+    show_null_table : bool
+        Print one row per null: index, charge, type from the trilinear
+        Jacobian and, if available, nearest opposite-charge null, distance to
+        it in cells and resolution.
+    max_rows : int
+        Maximum number of rows of that table, in the order of ``res``.
+    show_pairs : bool
+        Print the unique links between nearest opposite-charge nulls.
+    max_pairs : int
+        Maximum number of links printed, in the order of ``res``, not the
+        closest ones.
 
     Returns
     -------
@@ -2469,7 +2498,18 @@ def topology_report(
         are counted apart, and may overlap: ``n_cells_uncertified`` (boxes
         undecided by the verification, or a proven root that could not be
         stored; also in cells left without nulls),
-        ``n_cells_root_overflow`` and ``n_cells_poincare_disagree``.
+        ``n_cells_root_overflow`` and ``n_cells_poincare_disagree`` (called
+        ``n_cells_degree_mismatch`` in ``res``).
+
+        If ``res`` was computed with ``jacobian_check=True``, the
+        ``n_type_unstable`` nulls that are not ``type_stable`` are split into
+        ``n_type_unknown`` (unknown for either Jacobian), ``n_type_differ``
+        (the types or charges of the two Jacobians differ, or the charge is
+        not the one of the type) and ``n_type_near_limit`` (they agree, but
+        the fan is too close to the radial/spiral limit).
+
+        ``poincare_agreement`` is NaN if no cell is comparable, and is missing
+        if the index was not computed.
     """
     use_l = str(use).lower()
     if use_l not in ("detj", "poincare"):
@@ -2545,7 +2585,9 @@ def topology_report(
         t, t_fd = np.asarray(res["null_type"]), np.asarray(res["null_type_fd"])
         unknown = (t == NULL_TYPE_UNKNOWN) | (t_fd == NULL_TYPE_UNKNOWN)
         charge_fd = np.sign(_det3_batch(res["jacobian_fd"])).astype(int)
-        differ = ~unknown & ((t != t_fd) | (charge_fd != sign_detJ))
+        differ = ~unknown & (
+            (t != t_fd) | (charge_fd != sign_detJ) | ~_type_matches_charge(t, sign_detJ)
+        )
         out["n_type_unstable"] = int(np.count_nonzero(unstable))
         out["n_type_unknown"] = int(np.count_nonzero(unknown))
         out["n_type_differ"] = int(np.count_nonzero(differ))
@@ -2961,7 +3003,9 @@ def find_magnetic_nulls(
         Classification (from J, or J - tr(J)I/3 if ``classify_traceless``)
             ``null_type`` (N,) int8: ``NULL_TYPE_*`` (0 unknown, 1 A, 2 B,
             3 As, 4 Bs); see :func:`null_type_name`.  A/As: converging fan,
-            charge +1; B/Bs: diverging fan, charge -1.
+            charge +1; B/Bs: diverging fan, charge -1.  With
+            ``classify_traceless`` and a large divergence the type can
+            contradict the charge, which always comes from the raw J.
             ``eigenvalues`` (N, 3) complex, LAPACK order.
             ``spine_vec``, ``fan_normal`` (N, 3): unit axes (arbitrary sign),
             NaN when unclassified.  ``fan_normal`` is the left eigenvector of
@@ -2985,7 +3029,8 @@ def find_magnetic_nulls(
             limit, over ||J||_F; positive for a radial fan, negative for a
             spiral one, NaN without a fan.
             ``type_stable`` (N,) bool: both Jacobians give the same known type
-            and the same charge, and for both the fan is farther from the
+            and the same charge, this is the charge of that type (+1 for A/As,
+            -1 for B/Bs), and for both the fan is farther from the
             radial/spiral limit than ``0.5 * jacobian_fd_diff``.  Where False,
             the grid does not determine the type.  True is agreement of two
             estimates from the same samples, not a proof: both can share an
@@ -3004,10 +3049,13 @@ def find_magnetic_nulls(
             ``j_perp_ratio``: same divided by |curl B|;
             ``current_spine_angle_deg``: acute angle between curl B and the
             spine axis, 0 (current along the spine) to 90 (current
-            perpendicular to the spine, which is not in the fan plane if the
-            fan is tilted) degrees.  Axial current does not make a null
-            spiral.  The trilinear curl has a first-order error, so the angle
-            is meaningless where ``current_ratio`` is within about twice
+            perpendicular to the spine) degrees.  If the fan is tilted, a
+            current at 90 degrees can lie in the fan plane or out of it; its
+            angle to that plane is
+            ``arcsin(|curlB_vec . fan_normal| / |curlB_vec|)``.  Axial current
+            does not make a null spiral.  The trilinear curl has a first-order
+            error, so the angle is meaningless where ``current_ratio`` is within
+            about twice
             ``current_ratio_err``; ``current_spine_angle_deg_fd`` is then the
             one to use.
             ``fan_tilt_deg``: angle between the spine and the fan normal, 0 for
@@ -3273,6 +3321,7 @@ def find_magnetic_nulls(
         )
         charge_fd = np.sign(_det3_batch(jac_fd))
         stable = (fd["null_type"] == cdict["null_type"]) & (charge_fd == null_charge)
+        stable &= _type_matches_charge(cdict["null_type"], null_charge)
         norm = np.linalg.norm(jac, axis=(1, 2))
         with np.errstate(divide="ignore", invalid="ignore"):
             diff = np.linalg.norm(jac - jac_fd, axis=(1, 2)) / norm

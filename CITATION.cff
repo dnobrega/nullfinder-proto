@@ -5,10 +5,10 @@ type: software
 authors:
   - family-names: "Nóbrega-Siverio"
     given-names: "Daniel"
-version: "0.2.1"
+version: "0.2.2"
 repository-code: "https://github.com/dnobrega/nullfinder-proto"
 url: "https://github.com/dnobrega/nullfinder-proto"
-date-released: 2026-12-18
+date-released: 2026-12-25
 license: "BSD-3-Clause"
 keywords:
   - "magnetic null points"

@@ -26,13 +26,13 @@ so the results are mutually consistent.
   (Bernstein subdivision), and multi-start Newton, followed by a
   verification step: every surviving cell is subdivided until each sub-box
   is shown to hold no null (Bernstein or Krawczyk test) or exactly one
-  (Krawczyk test), and any such null that Newton missed is computed. Every
-  null of the trilinear interpolant is thus found, including several per
-  cell and close pairs. The tests run in ordinary floating-point arithmetic,
-  without directed rounding: this is a numerical verification rather than a
-  formal proof, which could only be fooled where |B| or det J is at the
-  level of rounding error. Cells that cannot be verified are counted in
-  `n_cells_uncertified`.
+  (Krawczyk test), and any such null that Newton missed is computed. In a
+  verified cell every null of the trilinear interpolant is thus accounted
+  for, including several per cell and close pairs. The subdivision is limited
+  in depth and in work: the cells left undecided, mostly near degenerate nulls
+  and nearly coincident pairs, are counted in `n_cells_uncertified`. The tests
+  run in ordinary floating-point arithmetic, without directed rounding, so
+  this is a numerical verification rather than a formal proof.
 - **Scale invariant.** All tolerances are relative by default: results do not
   depend on the field or length units.
 - **Any grid orientation and memory layout.** Increasing or decreasing axes,
@@ -70,14 +70,19 @@ package directory is read-only, set `NUMBA_CACHE_DIR` to a writable folder.
 ## Quick start
 
 ```python
+import numpy as np
 from nullfinder_proto import find_magnetic_nulls, topology_report
 
-# bx, by, bz: arrays of shape (nx, ny, nz), sampled at the nodes (x[i], y[j], z[k])
+# Components sampled at the same nodes (x[i], y[j], z[k]), shape (nx, ny, nz)
+x = y = z = np.linspace(-1.0, 1.0, 8)
+X, Y, Z = np.meshgrid(x, y, z, indexing="ij")
+bx, by, bz = X, 2 * Y, -3 * Z
+
 res = find_magnetic_nulls(bx, by, bz, x, y, z)
 
-res["pos"]  # (N, 3) null positions
-res["null_type"]  # 1 = A, 2 = B, 3 = As, 4 = Bs, 0 = unknown
-res["null_charge"]  # +1 / -1
+res["pos"]  # (N, 3) null positions: here one null, at the origin
+res["null_type"]  # 1 = A, 2 = B, 3 = As, 4 = Bs, 0 = unknown: here 2
+res["null_charge"]  # +1 / -1: here -1
 res["spine_vec"], res["fan_normal"]
 res["nearest_opposite_distance_cells"], res["resolution_name"]
 
@@ -131,11 +136,11 @@ computed from second-order finite differences at the nodes around it
 whether both give the same type and charge, with the fan clearly away from the
 limit between radial and spiral (`fan_margin`).
 
-To keep only the nulls whose type can be trusted:
+To select the nulls whose type can be trusted (for a periodic field, use the
+padded arrays and `periodic_axes` as above):
 
 ```python
-import numpy as np
-
+res = find_magnetic_nulls(bx, by, bz, x, y, z, jacobian_check=True)
 separated = np.isin(res["resolution_name"], ["resolved", "isolated"])
 reliable = res["is_verified"] & ~res["is_singular"] & res["type_stable"] & separated
 ```
@@ -149,10 +154,10 @@ reliable = res["is_verified"] & ~res["is_singular"] & res["type_stable"] & separ
 | `is_verified` | Every root of the cell of this null is accounted for. False in cells counted in `n_cells_uncertified`, `n_cells_root_overflow` or `n_cells_degree_mismatch` (Poincaré index different from the summed charge of the cell), and everywhere with `certify_depth=0`. |
 | `nearest_opposite_distance_cells` | Distance to the nearest opposite-charge null in fractional index space (`cell + q`), i.e. in grid cells along each axis, also on stretched or anisotropic grids. |
 | `resolution_name` | `resolved` (≥ 1 cell), `marginal` (0.5–1), `unresolved` (< 0.5), `isolated` (no opposite charge present), `degenerate` (charge 0). Thresholds are parameters. |
-| `type_stable` | Only with `jacobian_check=True`. The trilinear and the finite-difference Jacobians give the same known type and charge, and for both the fan is farther from the radial/spiral limit (`fan_margin`) than half their difference (`jacobian_fd_diff`). Both Jacobians can agree on a spurious spiral when the fan is nearly isotropic; the margin catches most of these cases, but not all: near a cell edge both can share the same error. True means agreement of two estimates, not a proof. Where False, the grid does not determine the type. When reporting fractions of spiral and radial nulls, give the undetermined ones too: the filter does not discard both families in the same proportion. In a smooth, resolved field `null_type_fd` is the more accurate one. Read it together with `resolution_name`: for `unresolved` nulls the type is not reliable even where `type_stable` is True, because both Jacobians vary within the cell. |
-| `current_ratio` | ‖curl B‖ / ‖J‖_F, from 0 to √2. The trilinear interpolant adds a spurious current of first order in the grid spacing, so `is_potential` (`current_tol = 1e-8`) is False for practically any sampled field; with `jacobian_check=True`, `current_ratio_err` (difference of the two curl vectors over ‖J‖_F) is of the size of that error; it was larger than the actual error for 94–95% of the nulls of smooth test fields, and twice it for 98–99%. It is an empirical estimate, not a bound. |
+| `type_stable` | Only with `jacobian_check=True`. The trilinear and the finite-difference Jacobians give the same known type and charge, type and charge are consistent with each other, and for both the fan is farther from the radial/spiral limit (`fan_margin`) than half their difference (`jacobian_fd_diff`). Both Jacobians can agree on a spurious spiral when the fan is nearly isotropic; the margin catches most of these cases, but not all: near a cell edge both can share the same error. True means agreement of two estimates, not a proof. Where False, the grid does not determine the type. When reporting fractions of spiral and radial nulls, give the undetermined ones too: the filter does not discard both families in the same proportion. In a smooth, resolved field `null_type_fd` is the more accurate one. Read it together with `resolution_name`: for `unresolved` nulls the type is not reliable even where `type_stable` is True, because both Jacobians vary within the cell. |
+| `current_ratio` | ‖curl B‖ / ‖J‖_F, from 0 to √2. The trilinear interpolant adds a spurious current of first order in the grid spacing, so `is_potential` (`current_tol = 1e-8`) is False for practically any sampled field; with `jacobian_check=True`, `current_ratio_err` (difference of the two curl vectors over ‖J‖_F) is of the size of that error. It is an empirical estimate, not a bound. |
 | `div_residual` | ‖tr J‖ / ‖J‖_F. The trilinear interpolant is not pointwise solenoidal even for discretely solenoidal data; values of a few × 1e-2 are normal for turbulence-like fields. `div_warning` uses `div_tol_rel = 0.1`. |
-| `current_spine_angle_deg` | Acute angle between `curl B` and the spine axis. 0° means current along the spine; it does not make the null spiral by itself. 90° means current perpendicular to the spine, which lies outside the fan plane if the fan is tilted (`fan_tilt_deg`). The direction of a weak current is not reliable with the trilinear Jacobian: where `current_ratio <= 2 * current_ratio_err`, use `current_spine_angle_deg_fd` (with `jacobian_check=True`). In a test field with weak axial current at 48³ the trilinear angle was 54° and the finite-difference one 0.00003°, for an exact 0°. |
+| `current_spine_angle_deg` | Acute angle between `curl B` and the spine axis. 0° means current along the spine; it does not make the null spiral by itself. 90° means current perpendicular to the spine; if the fan is tilted (`fan_tilt_deg`), it can lie in the fan plane or out of it. The direction of a weak current is not reliable with the trilinear Jacobian: where `current_ratio <= 2 * current_ratio_err`, use `current_spine_angle_deg_fd` (with `jacobian_check=True`). |
 | `fan_tilt_deg` | Angle between the spine and the fan normal: 0° for a fan perpendicular to the spine. `fan_is_perpendicular` compares with `current_tol` and is False for practically any sampled field; use this angle instead. |
 | `total_charge` | Sum of detected null charges. For a fully periodic domain with all isolated nulls accounted for, the net charge is expected to be zero. In an open volume, the total charge need not vanish: when B is nonzero on the boundary, it equals the degree of the field-direction map on that boundary. |
 
@@ -211,7 +216,7 @@ densities and performance characteristics.
 [`benchmarks/olshevsky2020_null_benchmark.ipynb`](benchmarks/olshevsky2020_null_benchmark.ipynb)
 compares the detected nulls with the 14 known positions and optionally with the
 [Chiti (2020) null finder](https://github.com/FedericaChiti/Null_Finder).
-Chiti's code is not included: set `FEDERICA_PATH` in the notebook to run that
+Chiti's code is not included: set `CHITI_PATH` in the notebook to run that
 comparison. Its null classifications are calculated separately in the
 notebook, rather than by the Chiti finder itself.
 

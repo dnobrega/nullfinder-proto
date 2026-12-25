@@ -68,8 +68,8 @@ def test_null_on_a_shared_face_excludes_both_cells(remove_duplicates):
     g.append(np.array([-0.43, 0.57]))
     B = sample(lambda X, Y, Z: (X * Z - 1 / 16, -Y * (1 + Z), Z - X), *g)
     r = run(*B, *g, remove_duplicates=remove_duplicates)
+    assert len(r["pos"]) == (2 if remove_duplicates else 3)
     rep = nf.topology_report(r, verbose=False)
-    assert rep["n_cells"] == 2
     assert rep["n_cells_poincare_valid"] == 0
 
 
@@ -135,3 +135,73 @@ def test_report_counts_unverified_occupied_cells(capsys):
     rep = nf.topology_report(close_pair())
     assert rep["n_cells_unverified"] == 1
     assert "occupied cells not verified: 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("x0", [-1e-7, 0.0, 1e-7])
+def test_null_just_outside_the_grid_is_not_listed(x0, direction):
+    # |B| at the boundary is within the tolerance of Newton in the three cases.
+    a = 1e-5
+    x, y = np.arange(4.0)[::direction], np.arange(-1.5, 2.0)
+    B = sample(lambda X, Y, Z: (a * (X - x0) + Y, 2 * Y, -(2 + a) * Z), x, y, y)
+    r = run(*B, x, y, y)
+    assert r["n_cells_uncertified"] == 0
+    if x0 < 0:
+        assert len(r["pos"]) == 0
+    else:
+        np.testing.assert_allclose(r["pos"], [[x0, 0, 0]], atol=1e-10)
+
+
+def zeros_of_bilinear(f, g):
+    """Zeros of two bilinear interpolants, in cells, from their resultant."""
+    out = []
+    for i, j in np.ndindex(f.shape[0] - 1, f.shape[1] - 1):
+        # a0 + a1 u + (a2 + a3 u) v = 0 for each component
+        (a0, a1, a2, a3), (b0, b1, b2, b3) = (
+            (
+                c[0, 0],
+                c[1, 0] - c[0, 0],
+                c[0, 1] - c[0, 0],
+                c[1, 1] - c[1, 0] - c[0, 1] + c[0, 0],
+            )
+            for c in (f[i : i + 2, j : j + 2], g[i : i + 2, j : j + 2])
+        )
+        poly = [
+            b1 * a3 - b3 * a1,
+            b0 * a3 + b1 * a2 - b2 * a1 - b3 * a0,
+            b0 * a2 - b2 * a0,
+        ]
+        for u in np.roots(poly):
+            v = -(a0 + a1 * u.real) / (a2 + a3 * u.real)
+            if u.imag == 0 and 0 <= u.real <= 1 and 0 <= v <= 1:
+                out.append((i + u.real, j + v))
+    return np.array(out)
+
+
+def test_nulls_on_a_symmetry_plane_are_found():
+    # Bz is odd in z: the nulls of the lower boundary are exactly on the plane of
+    # the nodes, and are those of (Bx, By) in it.  Some have another null closer
+    # than 0.01 cells, which needs a larger certify_depth.
+    n = 24
+    x, z = np.arange(float(n)), np.arange(3.0)
+    X, Y, Z = (2 * np.pi / n * c for c in np.meshgrid(x, x, z, indexing="ij"))
+    rng = np.random.default_rng(3)
+    for _ in range(100):
+        bx, by, bz = np.zeros((3, n, n, 3))
+        for _ in range(6):
+            k, l, m = rng.integers(1, 4, 3)  # noqa: E741
+            a, b = rng.normal(size=2)
+            px, py = rng.uniform(0, 2 * np.pi, 2)
+            sx, cx, sy, cy = (
+                f(v) for v in (k * X + px, l * Y + py) for f in (np.sin, np.cos)
+            )
+            bx += a * sx * cy * np.cos(m * Z)
+            by += b * cx * sy * np.cos(m * Z)
+            bz -= (a * k + b * l) / m * cx * cy * np.sin(m * Z)
+        exact = zeros_of_bilinear(bx[:, :, 0], by[:, :, 0])
+        r = run(bx, by, bz, x, x, z, certify_depth=16)
+        found = r["pos"][r["pos"][:, 2] < 1e-9, :2]
+        assert len(found) == len(exact)
+        d = np.abs(found[:, None] - exact[None]).max(axis=2)
+        assert np.all(d.min(axis=0) < 1e-6)
+        assert np.all(d.min(axis=1) < 1e-6)

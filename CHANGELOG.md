@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.2 — 2026-12-25
+
+### Fixed
+- A null outside the grid, or outside a cell, by up to 1e-6 cells could be listed
+  on the face as verified; and some nulls exactly on a face, as in fields that are
+  symmetric about the boundary, were missed (their cells were counted in
+  `n_cells_uncertified`).  A root is now kept if it lies in the cell to within the
+  rounding error of its position.
+- The period of a stretched periodic axis with coordinates far from the origin was
+  inferred as if the axis were uniform (0.3.1).  An axis is now uniform if its
+  spacing is constant to 0.1 %; otherwise `periods` is required.
+- `type_stable` could be True for a fan at the limit between radial and spiral to
+  within the tolerance of the eigenvalues (1e-10).
+- Integer options such as `certify_depth` were truncated, so that 0.9 disabled the
+  verification; they now raise an error.  `duplicate_tol_factor` and
+  `root_duplicate_q_tol` must be finite and non-negative, like the other
+  tolerances.
+- The source distribution lacked the files needed to run its tests, and the
+  documentation.
+
+### Changed
+- README: the periodic example uses a periodic field (it closed a linear one), and
+  the installation of a given release is explained.
+- The error for a repeated last layer mentions `periods`, for grids of distinct
+  nodes with equal values in both layers.
+- Documentation: pairs at zero distance on a face, angle of a current that is not
+  significant, axes with two nodes, rounding of the reference positions of the
+  benchmark, and all keys of `topology_report`.
+
 ## 0.3.1 — 2026-12-25
 
 ### Fixed

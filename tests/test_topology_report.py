@@ -103,6 +103,8 @@ def test_expected_charge_must_be_an_integer():
         {"current_tol": np.nan},
         {"div_tol_rel": -0.1},
         {"singular_tol": np.inf},
+        {"duplicate_tol_factor": np.nan},
+        {"root_duplicate_q_tol": np.nan},
         {"resolution_resolved_threshold": 0.2},
     ],
 )
@@ -110,6 +112,13 @@ def test_rejects_bad_options(kw):
     x, y, z = offset_grid(12)
     with pytest.raises(ValueError, match=next(iter(kw))):
         run(*sample(linear_b, x, y, z), x, y, z, **kw)
+
+
+def test_integer_options_are_not_truncated():
+    # certify_depth=0.9 would become 0, which disables the verification.
+    x, y, z = offset_grid(12)
+    with pytest.raises(TypeError, match="integer"):
+        run(*sample(linear_b, x, y, z), x, y, z, certify_depth=0.9)
 
 
 def test_zero_current_tol_accepts_zero_current():

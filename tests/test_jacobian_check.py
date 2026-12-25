@@ -146,6 +146,16 @@ def test_radial_fan_resolved_by_the_grid_is_stable():
         assert r["fan_margin"][0] > 0
 
 
+@pytest.mark.parametrize("eps", [1e-11, 1e-3])
+def test_type_at_the_limit_is_not_stable(eps):
+    # Fan eigenvalues 1 +- i eps: real to the tolerance of the first case.
+    r = linear(np.array([[1.0, eps, 0], [-eps, 1, 0], [0, 0, -2]]))
+    assert r["fan_margin"][0] < 0
+    assert r["type_stable"][0] == (eps > 1e-10)
+    rep = nf.topology_report(r, verbose=False)
+    assert rep["n_type_near_limit"] == (eps < 1e-10)
+
+
 def test_fan_margin_of_linear_fields():
     rng = np.random.default_rng(3)
     x = np.array([-0.5, 0.5])

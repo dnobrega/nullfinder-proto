@@ -44,7 +44,8 @@ cells are verified, the interpolant has no null within that distance of the thre
 rather than the search having missed it.
 
 `Found` counts all the detections, and the errors are distances, in units of the
-domain coordinates, for the matched ones.
+domain coordinates, for the matched ones. The published positions are rounded, by
+4×10⁻⁵ on average, which is part of the error at 512³.
 
 ## Strong scaling
 

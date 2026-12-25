@@ -5,7 +5,7 @@ type: software
 authors:
   - family-names: "Nóbrega-Siverio"
     given-names: "Daniel"
-version: "0.3.1"
+version: "0.3.2"
 repository-code: "https://github.com/dnobrega/nullfinder-proto"
 url: "https://github.com/dnobrega/nullfinder-proto"
 date-released: 2026-12-25

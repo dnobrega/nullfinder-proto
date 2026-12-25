@@ -54,7 +54,7 @@ References
 * Lau, Y.-T. & Finn, J. M. 1990, ApJ 350, 672 (A/B null types).
 * Parnell, C. E., Smith, J. M., Neukirch, T. & Priest, E. R. 1996,
   Phys. Plasmas 3, 759 (linear null classification).
-* Haynes, M. & Parnell, C. E. 2007, Phys. Plasmas 14, 082107 (trilinear null
+* Haynes, A. L. & Parnell, C. E. 2007, Phys. Plasmas 14, 082107 (trilinear null
   finding).
 """
 
@@ -722,6 +722,38 @@ def _exclusion_filter(bx, by, bz, candidates, depth, b_tol_abs, b_tol_rel):
 # ============================================================
 
 
+# Rounding error of the interpolated field, relative to the field of the cell,
+# allowed for in the position of a root on the boundary of the cell.
+FIELD_ROUNDING = 64.0 * np.finfo(np.float64).eps
+
+
+@njit(cache=NUMBA_CACHE, fastmath=FASTMATH)
+def _clamp_root_to_cell(q0, q1, q2, B, Jq, bscale):
+    """Move a root found just outside the closed cell to its boundary.
+
+    Returns inside, q0, q1, q2.  Rounding of the field displaces a root by up to
+    ``FIELD_ROUNDING * bscale * ||Jq^-1||``, so that a null on a face can be
+    found slightly outside from both cells.  A root farther away is not in this
+    cell.  B and Jq are the field and its Jacobian at q.
+    """
+    if min(q0, q1, q2) >= 0.0 and max(q0, q1, q2) <= 1.0:
+        return True, q0, q1, q2
+    ok, d0, d1, d2, det = _solve_3x3_scalars(Jq, B, 0.0, 0.0)
+    if ok:
+        # Newton stops at the tolerance of |B|: one more step, to rounding.
+        q0, q1, q2 = q0 - d0, q1 - d1, q2 - d2
+        adj2 = 0.0
+        for r in range(3):
+            r1, r2 = (r + 1) % 3, (r + 2) % 3
+            for c in range(3):
+                c1, c2 = (c + 1) % 3, (c + 2) % 3
+                adj2 += (Jq[r1, c1] * Jq[r2, c2] - Jq[r1, c2] * Jq[r2, c1]) ** 2
+        error = FIELD_ROUNDING * (1.0 + bscale * np.sqrt(adj2) / np.abs(det))
+        if min(q0, q1, q2) < -error or max(q0, q1, q2) > 1.0 + error:
+            return False, q0, q1, q2
+    return True, min(1.0, max(0.0, q0)), min(1.0, max(0.0, q1)), min(1.0, max(0.0, q2))
+
+
 @njit(cache=NUMBA_CACHE, fastmath=FASTMATH)
 def _refine_null_in_cell_from_start(
     bx,
@@ -738,6 +770,7 @@ def _refine_null_in_cell_from_start(
     q2_start,
     max_iter,
     b_tol_eff,
+    bscale,
     q_tol,
     det_tol_abs,
     det_tol_rel,
@@ -810,9 +843,9 @@ def _refine_null_in_cell_from_start(
         return False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, bnorm
 
     # Report the root inside the closed cell and re-check it there.
-    qx = min(1.0, max(0.0, q0))
-    qy = min(1.0, max(0.0, q1))
-    qz = min(1.0, max(0.0, q2))
+    inside, qx, qy, qz = _clamp_root_to_cell(q0, q1, q2, B, Jq, bscale)
+    if not inside:
+        return False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, bnorm
     _trilinear_value_and_jac_cell(bx, by, bz, i, j, k, qx, qy, qz, B, Jq)
     bnorm = np.sqrt(B[0] * B[0] + B[1] * B[1] + B[2] * B[2])
     if bnorm > b_tol_eff:
@@ -1049,8 +1082,8 @@ def _certify_cell(
     k,
     max_depth,
     eps,
+    bscale,
     max_iter,
-    q_tol,
     null_q,
     base,
     nroots,
@@ -1067,8 +1100,8 @@ def _certify_cell(
     Sub-boxes still inconclusive at ``max_depth`` are counted as unresolved;
     they occur near degenerate nulls and near-coincident pairs.
 
-    Known roots are ``null_q[base:base+nroots]``.  New roots (cell q units,
-    possibly slightly outside [0, 1]) are written to ``new_q``.
+    Known roots are ``null_q[base:base+nroots]``.  New roots (cell q units) are
+    written to ``new_q``.
     Returns (number of new roots, number of unresolved sub-boxes).
     """
     cap = 7 * max_depth + 8
@@ -1170,12 +1203,8 @@ def _certify_cell(
             if ok and abs(r0 - c0) <= w and abs(r1 - c1) <= w and abs(r2 - c2) <= w:
                 # Keep it only if it lies in this (closed) cell; a root in the
                 # inflation margin outside the cell belongs to a neighbour.
-                if (
-                    -q_tol <= r0 <= 1.0 + q_tol
-                    and -q_tol <= r1 <= 1.0 + q_tol
-                    and -q_tol <= r2 <= 1.0 + q_tol
-                    and nnew < new_q.shape[0]
-                ):
+                inside, r0, r1, r2 = _clamp_root_to_cell(r0, r1, r2, B, Jq, bscale)
+                if inside and nnew < new_q.shape[0]:
                     new_q[nnew, 0] = r0
                     new_q[nnew, 1] = r1
                     new_q[nnew, 2] = r2
@@ -1305,6 +1334,7 @@ def _refine_candidates(
                 starts[s, 2],
                 max_iter,
                 b_tol_eff,
+                bscale,
                 q_tol,
                 det_tol_abs,
                 det_tol_rel,
@@ -1350,8 +1380,8 @@ def _refine_candidates(
                 k,
                 certify_depth,
                 b_tol_eff,
+                bscale,
                 max_iter,
-                q_tol,
                 null_q,
                 base,
                 nroots,
@@ -1361,8 +1391,7 @@ def _refine_candidates(
                 Ainv,
             )
             for s in range(nnew):
-                # Already a root: this only clamps it to the closed cell and
-                # computes the physical Jacobian.
+                # Already a root: this only computes the physical Jacobian.
                 ok, xn, yn, zn, qx, qy, qz, bn = _refine_null_in_cell_from_start(
                     bx,
                     by,
@@ -1378,6 +1407,7 @@ def _refine_candidates(
                     new_q[s, 2],
                     max_iter,
                     b_tol_eff,
+                    bscale,
                     q_tol,
                     det_tol_abs,
                     det_tol_rel,
@@ -1626,9 +1656,8 @@ def _period_length(c, ax, periods):
         # Same sign as the axis direction, so the extended axis stays monotonic.
         return length * np.sign(extent)
     step = extent / (c.size - 1)
-    # Coordinates are often stored in single precision.
-    rounding = 2.0 * np.finfo(np.float32).eps * np.max(np.abs(c))
-    if not np.allclose(np.diff(c), step, rtol=1e-6, atol=rounding):
+    # Loose enough for coordinates stored in single precision.
+    if not np.allclose(np.diff(c), step, rtol=1.0e-3, atol=0.0):
         raise ValueError(
             f"axis {ax} is not uniform; pass its period length in `periods`."
         )
@@ -1665,7 +1694,8 @@ def _check_seam(comps, ax, periods):
     if repeated and ax not in periods:
         raise ValueError(
             f"periodic_axes: the last node layer of axis {ax} repeats the first "
-            "one; remove it from the field and the coordinates."
+            "one; remove it from the field and the coordinates.  If all the nodes "
+            "are distinct, give the period in `periods`."
         )
     if seam > 100.0 * inner:
         warnings.warn(
@@ -2082,6 +2112,10 @@ def _unit_rows(v):
     return out
 
 
+# Eigenvalues are real, or of definite sign, only to this fraction of the largest.
+EIGEN_REL_TOL = 1.0e-10
+
+
 def _type_matches_charge(null_type, charge):
     """True where the charge is the one of the type: +1 for A/As, -1 for B/Bs.
 
@@ -2194,7 +2228,7 @@ def _classify_nulls(
     re = ev.real
     im = ev.imag
     scale = np.max(np.abs(ev), axis=1)
-    tol = 1.0e-10 * np.where(np.isfinite(scale) & (scale > 0.0), scale, 1.0e-300)
+    tol = EIGEN_REL_TOL * np.where(np.isfinite(scale) & (scale > 0.0), scale, 1.0e-300)
     cmask = np.abs(im) > tol[:, None]
     ncomplex = cmask.sum(axis=1)
 
@@ -2363,7 +2397,8 @@ def _finite_difference_jacobian(bx, by, bz, x, y, z, cell, q, periodic):
 
 
 # The type counts as stable only if the fan is farther from the radial/spiral
-# limit than this fraction of the difference between the two Jacobians.
+# limit than this fraction of the difference between the two Jacobians, and than
+# the tolerance of the eigenvalues.
 TYPE_MARGIN_FACTOR = 0.5
 
 
@@ -2650,7 +2685,16 @@ def topology_report(
         the fan is too close to the radial/spiral limit).
 
         ``poincare_agreement`` is NaN if no cell is comparable, and is missing
-        if the index was not computed.
+        if the index was not computed (``poincare_computed`` False).
+
+        ``n_nulls``, ``n_singular``, ``null_type_counts`` and
+        ``sign_detJ_counts`` count all the nulls of ``res``, and
+        ``sum_sign_detJ`` is their total charge.  ``detJ``, ``sign_detJ`` and
+        ``poincare`` have one value per null.  ``n_cells_zero_field`` and the
+        resolution keys (``snapshot_resolution``,
+        ``min_opposite_distance_cells`` and the counts of nulls and pairs) are
+        those of ``res``.  ``charge_source_note`` accompanies ``charge_ok`` with
+        ``use="poincare"``.
     """
     use_l = str(use).lower()
     if use_l not in ("detj", "poincare"):
@@ -2927,6 +2971,7 @@ def find_magnetic_nulls(
         units) and 0 by default, which keeps the result scale invariant.
     q_tol : float
         Margin around the normalised cell box [0, 1]^3 allowed during Newton.
+        A root is kept only if it lies in the cell to within rounding.
     det_tol, det_tol_rel : float
         Singular-Jacobian thresholds for the Newton step:
         ``|det| > max(det_tol, det_tol_rel * ||Jq||_F^3)``.  ``det_tol`` is
@@ -2952,7 +2997,7 @@ def find_magnetic_nulls(
         still undecided
         at this depth (edge ``2**-certify_depth`` cells) are counted in
         ``n_cells_uncertified``; they occur only near degenerate nulls and
-        near-coincident pairs (closer than about 0.005 cells in tests at the
+        near-coincident pairs (closer than about 0.01 cells in tests at the
         default depth), whose nulls Newton usually still finds.  Near line
         (sheet) nulls the work per cell would grow as ``2**certify_depth``
         (``4**certify_depth``), so it is capped at a fixed number of sub-boxes
@@ -3057,8 +3102,8 @@ def find_magnetic_nulls(
             interpolant.  For a null exactly on a cell face, edge or node the
             interpolant is only continuous, so J is the one-sided Jacobian of
             the cell that was kept.
-            ``detJ`` (N,), ``null_charge`` (N,) int: sign(det J), 0 only if
-            det J is exactly 0.
+            ``detJ`` (N,) float: det J.
+            ``null_charge`` (N,) int: its sign, 0 only if det J is exactly 0.
             ``is_singular`` (N,) bool: J is nearly singular, so that rounding or
             interpolation errors can change the charge and the type (see
             ``singular_tol``).  ``n_singular`` counts them.
@@ -3111,7 +3156,8 @@ def find_magnetic_nulls(
             ``type_stable`` (N,) bool: both Jacobians give the same known type
             and the same charge, this is the charge of that type (+1 for A/As,
             -1 for B/Bs), and for both the fan is farther from the
-            radial/spiral limit than ``0.5 * jacobian_fd_diff``.  Where False,
+            radial/spiral limit than ``0.5 * jacobian_fd_diff`` (and than 1e-10,
+            the tolerance of the eigenvalues).  Where False,
             the grid does not determine the type.  True is agreement of two
             estimates from the same samples, not a proof: both can share an
             error of order h**2, e.g. near a cell edge, so that a nearly
@@ -3205,22 +3251,22 @@ def find_magnetic_nulls(
     add_resolution_diagnostics = _parse_bool(
         add_resolution_diagnostics, "add_resolution_diagnostics"
     )
-    max_roots_per_cell = int(max_roots_per_cell)
+    max_roots_per_cell = operator.index(max_roots_per_cell)
     if max_roots_per_cell < 1:
         raise ValueError("max_roots_per_cell must be >= 1.")
-    exclusion_depth = int(exclusion_depth)
+    exclusion_depth = operator.index(exclusion_depth)
     if exclusion_depth < 0:
         raise ValueError("exclusion_depth must be >= 0.")
-    max_seed_starts = int(max_seed_starts)
+    max_seed_starts = operator.index(max_seed_starts)
     if max_seed_starts < 0:
         raise ValueError("max_seed_starts must be >= 0.")
-    certify_depth = int(certify_depth)
+    certify_depth = operator.index(certify_depth)
     if not 0 <= certify_depth <= 40:
         raise ValueError("certify_depth must be between 0 and 40.")
-    chunk_size = int(chunk_size)
+    chunk_size = operator.index(chunk_size)
     if chunk_size < 1:
         raise ValueError("chunk_size must be >= 1.")
-    poincare_max_depth = int(poincare_max_depth)
+    poincare_max_depth = operator.index(poincare_max_depth)
     if poincare_max_depth < 0:
         raise ValueError("poincare_max_depth must be >= 0.")
     for name, val in (
@@ -3229,6 +3275,8 @@ def find_magnetic_nulls(
         ("det_tol", det_tol),
         ("det_tol_rel", det_tol_rel),
         ("q_tol", q_tol),
+        ("duplicate_tol_factor", duplicate_tol_factor),
+        ("root_duplicate_q_tol", root_duplicate_q_tol),
         ("singular_tol", singular_tol),
         ("current_tol", current_tol),
         ("div_tol_rel", div_tol_rel),
@@ -3423,7 +3471,9 @@ def find_magnetic_nulls(
             curl_err /= norm
         margin = _fan_margin(jac, cdict["fan_normal"])
         margin_fd = _fan_margin(jac_fd, fd["fan_normal"])
-        clear = np.fmin(np.abs(margin), np.abs(margin_fd)) > TYPE_MARGIN_FACTOR * diff
+        clear = np.fmin(np.abs(margin), np.abs(margin_fd)) > np.maximum(
+            TYPE_MARGIN_FACTOR * diff, EIGEN_REL_TOL
+        )
         cdict.update(
             jacobian_fd=jac_fd,
             null_type_fd=fd["null_type"],

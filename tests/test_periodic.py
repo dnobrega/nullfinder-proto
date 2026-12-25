@@ -187,6 +187,17 @@ def test_same_catalogue_on_stretched_axes():
     assert_same_as_tiled(b, c, (0, 2), periods={0: 9.0, 2: 12.5})
 
 
+@pytest.mark.parametrize("origin", [0.0, 1e7])
+def test_stretched_axis_is_recognised_far_from_the_origin(origin):
+    x = origin + np.array([0.0, 1.0, 2.0, 3.0, 5.0, 6.0])  # period 8
+    g = (x, np.array([-0.37, 0.63]), np.array([-0.43, 0.57]))
+    B = sample(lambda X, Y, Z: (Y, Z, np.sin((X - origin + 0.4) * np.pi / 4)), *g)
+    with pytest.raises(ValueError, match="not uniform"):
+        run(*B, *g, periodic_axes=(0,))
+    r = run(*B, *g, periodic_axes=(0,), periods={0: 8.0})
+    np.testing.assert_allclose(r["pos"][:, 0] - origin, [3.67508, 7.50953], atol=1e-5)
+
+
 def test_two_nodes_per_period():
     b = np.random.default_rng(8).normal(size=(3, 2, 6, 6))
     assert_same_as_tiled(b, [np.arange(float(n)) for n in (2, 6, 6)], (0,))

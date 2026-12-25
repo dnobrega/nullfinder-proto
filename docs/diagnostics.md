@@ -22,7 +22,7 @@ or exactly one. `topology_report` prints the outcome under `completeness`:
 | Key | Cells that it counts | What to do |
 |---|---|---|
 | `n_cells_unverified` (report) | Cells with a null that is not `is_verified`, for any of the next three reasons | |
-| `n_cells_uncertified` | Sub-boxes undecided: degenerate nulls or nearly coincident pairs (in our tests, closer than about 0.005 cells). Includes cells where no null was found | Increase `certify_depth` for close pairs |
+| `n_cells_uncertified` | Sub-boxes undecided: degenerate nulls or nearly coincident pairs (in our tests, closer than about 0.01 cells). Includes cells where no null was found | Increase `certify_depth` for close pairs |
 | `n_cells_root_overflow` | More roots than `max_roots_per_cell`; the rest were discarded | Increase it |
 | `n_cells_degree_mismatch` (`n_cells_poincare_disagree` in the report) | Poincaré index different from the summed charge of the nulls | Increase `poincare_max_depth`; if the mismatch persists, a null is missing or spurious |
 | `n_cells_zero_field` | B = 0 at the eight vertices; skipped | |
@@ -86,7 +86,8 @@ The derivatives of the trilinear interpolant have a first-order error, which can
 turn a radial null into a spiral one even when the nulls are well separated. With
 `jacobian_check=True` the Jacobian of each null is also computed from second-order
 finite differences at the nodes around it. The quantities derived from it end in
-`_fd`; in a smooth, resolved field they are the more accurate ones.
+`_fd`; in a smooth, resolved field they are the more accurate ones. An open axis with
+only two nodes has a single difference, so there both Jacobians agree by construction.
 
 `type_stable` is True if
 
@@ -94,7 +95,7 @@ finite differences at the nodes around it. The quantities derived from it end in
 - the charge is the one of that type, and
 - in both, the fan is farther from the limit between radial and spiral
   (`fan_margin`, positive for radial and negative for spiral) than half the
-  difference between the two Jacobians (`jacobian_fd_diff`).
+  difference between the two Jacobians (`jacobian_fd_diff`), and than 10⁻¹⁰.
 
 Where it is False, the grid does not determine the type. The report splits these
 nulls into unknown types, types that differ and types near the limit.
@@ -121,15 +122,22 @@ nulls into unknown types, types that differ and types near the limit.
 - **In which direction.** `current_spine_angle_deg` is the acute angle between curl B
   and the spine. It is meaningless where
   `current_ratio <= 2 * current_ratio_err`; use `current_spine_angle_deg_fd` there.
+  Neither has a meaning if there is no current (`is_potential`).
 
 A current along the spine (0°) does not by itself make the null spiral. A current
 perpendicular to it (90°) can lie in the fan plane or out of it if the fan is tilted
-(`fan_tilt_deg`). The angle between the current and the fan plane is
+(`fan_tilt_deg`). Its angle to the fan plane, with NaN for the nulls without a
+significant current, is
 
 ```python
+res = nf.find_magnetic_nulls(bx, by, bz, x, y, z, jacobian_check=True, verbose=False)
+
 curl, normal = res["curlB_vec"], res["fan_normal"]
-out_of_fan = np.abs(np.sum(curl * normal, axis=1)) / np.linalg.norm(curl, axis=1)
-angle_to_fan_plane = np.degrees(np.arcsin(np.clip(out_of_fan, 0, 1)))
+clear = ~res["is_potential"] & (res["current_ratio"] > 2 * res["current_ratio_err"])
+sine = np.full(len(curl), np.nan)
+sine[clear] = np.abs(np.sum(curl * normal, axis=1)[clear])
+sine[clear] /= np.linalg.norm(curl[clear], axis=1)
+angle_to_fan_plane = np.degrees(np.arcsin(np.clip(sine, 0, 1)))
 ```
 
 `spine_vec` and `fan_normal` are axes: their sign is arbitrary, and so is the one of
@@ -152,14 +160,16 @@ anisotropic grid need not be the closest one in physical units.
 | `resolution_name` | Distance to the nearest null of opposite charge |
 |---|---|
 | `resolved` | ≥ 1 cell |
-| `marginal` | 0.5–1 cell |
+| `marginal` | ≥ 0.5 and < 1 cell |
 | `unresolved` | < 0.5 cells: the pair may be an artefact of the sampling |
 | `isolated` | There is no null of opposite charge |
 | `degenerate` | The null has charge 0 |
 
-Two nulls of opposite charge at zero distance, on a face shared by two cells, are a
-single degenerate null of the field, where a component touches zero without changing
-sign: each cell sees one of its sides.
+Two nulls of opposite charge can be listed at zero distance, on a face shared by two
+cells. Each one is the null seen from one side, and the determinant of the Jacobian
+changes sign across the face. This happens, for instance, where a component touches zero
+without changing sign, which is a single degenerate null: compare both Jacobians before
+counting two.
 
 The links listed by the report are not disjoint pairs: several nulls can have the same
 nearest neighbour. `snapshot_resolution` is the status of the worst link.

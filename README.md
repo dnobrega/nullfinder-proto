@@ -26,6 +26,9 @@ Requires Python ≥ 3.10, NumPy, SciPy and Numba:
 pip install git+https://github.com/dnobrega/nullfinder-proto.git
 ```
 
+Append a tag to the address (`...nullfinder-proto.git@0.3.2`) to install a given
+release, for instance in a reproducible analysis.
+
 The first call compiles the kernels (a few seconds); compiled code is cached on
 disk afterwards. If the package directory is read-only, set `NUMBA_CACHE_DIR` to
 a writable folder.
@@ -72,7 +75,14 @@ on a periodic random field.
   listed once and distances use the nearest image:
 
 ```python
+# Periodic in x and y, open in z
+x = y = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+X, Y, Z = np.meshgrid(x, y, z, indexing="ij")
+bx, by, bz = np.sin(Y + 0.2), Z, np.sin(X + 0.3)
+
 res = find_magnetic_nulls(bx, by, bz, x, y, z, periodic_axes=(0, 1))
+
+res["pos"]  # four nulls, three of them between the last and the first nodes
 ```
 
 The last node must not repeat the first one; if it does, remove that layer. The data
@@ -96,11 +106,13 @@ the period: `periods={0: Lx}`.
 5. **The total charge must be zero only in a fully periodic domain.** In an open
    volume it can have any value.
 
-This selects the nulls whose type can be used, for instance, in statistics (for a
-periodic field, add `periodic_axes`):
+This selects the nulls whose type can be used, for instance, in statistics (omit
+`periodic_axes` if the volume is open):
 
 ```python
-res = find_magnetic_nulls(bx, by, bz, x, y, z, jacobian_check=True)
+res = find_magnetic_nulls(
+    bx, by, bz, x, y, z, periodic_axes=(0, 1), jacobian_check=True
+)
 separated = np.isin(res["resolution_name"], ["resolved", "isolated"])
 reliable = res["is_verified"] & ~res["is_singular"] & res["type_stable"] & separated
 ```

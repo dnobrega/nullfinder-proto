@@ -16,6 +16,9 @@
   with its limits.  The first example is now complete.
 
 ### Changed
+- Shorter README.  How to interpret the results is now in
+  `docs/diagnostics.md`, and validation and performance in
+  `benchmarks/README.md`.
 - Docstring of `topology_report`: all parameters and the split of the unstable
   types.
 - Benchmark notebook: add 64³ and the types from the finite-difference

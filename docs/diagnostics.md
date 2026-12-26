@@ -24,7 +24,7 @@ or exactly one. `topology_report` prints the outcome under `completeness`:
 | `n_cells_unverified` (report) | Cells with a null that is not `is_verified`, for any of the next three reasons | |
 | `n_cells_uncertified` | Sub-boxes undecided: degenerate nulls or nearly coincident pairs (in our tests, closer than about 0.01 cells). Includes cells where no null was found | Increase `certify_depth` for close pairs |
 | `n_cells_root_overflow` | More roots than `max_roots_per_cell`; the rest were discarded | Increase it |
-| `n_cells_degree_mismatch` (`n_cells_poincare_disagree` in the report) | Poincaré index different from the summed charge of the nulls | Increase `poincare_max_depth`; if the mismatch persists, a null is missing or spurious |
+| `n_cells_degree_mismatch` (`n_cells_poincare_disagree` in the report) | Poincaré index different from the summed charge of the nulls | Increase `poincare_max_depth`: the surface may be poorly sampled, above all if a null is close to a face. Otherwise, a null is missing or spurious |
 | `n_cells_zero_field` | B = 0 at the eight vertices; skipped | |
 
 The same cell can be in several of these counters, so do not add them. With
@@ -86,8 +86,8 @@ The derivatives of the trilinear interpolant have a first-order error, which can
 turn a radial null into a spiral one even when the nulls are well separated. With
 `jacobian_check=True` the Jacobian of each null is also computed from second-order
 finite differences at the nodes around it. The quantities derived from it end in
-`_fd`; in a smooth, resolved field they are the more accurate ones. An open axis with
-only two nodes has a single difference, so there both Jacobians agree by construction.
+`_fd`; in a smooth, resolved field they are the more accurate ones. The derivatives
+along an open axis with only two nodes are the same in both by construction.
 
 `type_stable` is True if
 
@@ -121,8 +121,9 @@ nulls into unknown types, types that differ and types near the limit.
   of that error. It is an empirical estimate, not a bound.
 - **In which direction.** `current_spine_angle_deg` is the acute angle between curl B
   and the spine. It is meaningless where
-  `current_ratio <= 2 * current_ratio_err`; use `current_spine_angle_deg_fd` there.
-  Neither has a meaning if there is no current (`is_potential`).
+  `current_ratio <= 2 * current_ratio_err`. There `current_spine_angle_deg_fd` can be
+  wrong too: trust it only if it does not change with the resolution. Neither has a
+  meaning if there is no current (`is_potential`).
 
 A current along the spine (0°) does not by itself make the null spiral. A current
 perpendicular to it (90°) can lie in the fan plane or out of it if the fan is tilted

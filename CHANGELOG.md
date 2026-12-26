@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.3 — 2026-12-26
+
+### Fixed
+- A null outside the grid by about 1e-7 cells could still be listed on the boundary
+  if Newton stopped at the face, because |B| was already within the tolerance there.
+  The last Newton step is now also applied to the roots found inside the cell.
+- Documentation: the finite-difference angle of a weak current is not reliable
+  either; with only two nodes in an open axis, both Jacobians share the derivatives
+  along that axis, not all of them; a mismatch of the Poincaré index can come from
+  the sampling of the surface.
+
+### Changed
+- Positions are more accurate, above all in close pairs.  They change by less than
+  1e-10 cells for well-separated nulls.  A null on an edge or face can be assigned to
+  another of the cells that share it, with its one-sided Jacobian.
+
 ## 0.3.2 — 2026-12-25
 
 ### Fixed

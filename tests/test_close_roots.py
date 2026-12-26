@@ -152,6 +152,26 @@ def test_null_just_outside_the_grid_is_not_listed(x0, direction):
         np.testing.assert_allclose(r["pos"], [[x0, 0, 0]], atol=1e-10)
 
 
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+def test_newton_can_stop_on_the_wrong_side_of_a_face(offset, direction):
+    # The only null is (x0, 0, 0).  From Y = Z = -h, the first Newton step lands at
+    # x0 + h**2, where |B| = a * h**2 is already within the tolerance.
+    a, h = 2.0**-16, 2.0**-12
+    x0 = offset * h**2
+    x, y = np.arange(4.0)[::direction], np.arange(-1.5, 2.0) - h
+    B = sample(lambda X, Y, Z: (a * (X - x0 + Y * Z) + Y, 2 * Y, -(2 + a) * Z), x, y, y)
+    # The null is so close to the face that its index needs a finer surface.
+    r = run(*B, x, y, y, poincare_max_depth=12)
+    assert r["n_cells_uncertified"] == 0
+    if x0 < 0:
+        assert len(r["pos"]) == 0
+    else:
+        np.testing.assert_allclose(r["pos"], [[x0, 0, 0]], rtol=0, atol=1e-10)
+        assert r["total_charge"] == -1
+        assert r["is_verified"].all()
+
+
 def zeros_of_bilinear(f, g):
     """Zeros of two bilinear interpolants, in cells, from their resultant."""
     out = []

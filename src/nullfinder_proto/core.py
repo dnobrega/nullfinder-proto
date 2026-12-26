@@ -729,19 +729,24 @@ FIELD_ROUNDING = 64.0 * np.finfo(np.float64).eps
 
 @njit(cache=NUMBA_CACHE, fastmath=FASTMATH)
 def _clamp_root_to_cell(q0, q1, q2, B, Jq, bscale):
-    """Move a root found just outside the closed cell to its boundary.
+    """Last Newton step of a root, and check that it is in the closed cell.
 
     Returns inside, q0, q1, q2.  Rounding of the field displaces a root by up to
     ``FIELD_ROUNDING * bscale * ||Jq^-1||``, so that a null on a face can be
-    found slightly outside from both cells.  A root farther away is not in this
-    cell.  B and Jq are the field and its Jacobian at q.
+    found slightly outside from both cells: it is moved to the face.  A root
+    farther away is not in this cell.  B and Jq are the field and its Jacobian
+    at q.
     """
-    if min(q0, q1, q2) >= 0.0 and max(q0, q1, q2) <= 1.0:
+    inside = min(q0, q1, q2) >= 0.0 and max(q0, q1, q2) <= 1.0
+    if inside and B[0] ** 2 + B[1] ** 2 + B[2] ** 2 <= (FIELD_ROUNDING * bscale) ** 2:
         return True, q0, q1, q2
     ok, d0, d1, d2, det = _solve_3x3_scalars(Jq, B, 0.0, 0.0)
     if ok:
-        # Newton stops at the tolerance of |B|: one more step, to rounding.
+        # Newton stops at the tolerance of |B|, which can be on the other side of
+        # a face: one more step, to rounding.
         q0, q1, q2 = q0 - d0, q1 - d1, q2 - d2
+        if min(q0, q1, q2) >= 0.0 and max(q0, q1, q2) <= 1.0:
+            return True, q0, q1, q2
         adj2 = 0.0
         for r in range(3):
             r1, r2 = (r + 1) % 3, (r + 2) % 3
@@ -3052,7 +3057,8 @@ def find_magnetic_nulls(
         cover the whole period.
     periods : dict, optional
         ``{axis: L}`` period lengths.  Required for non-uniform periodic axes;
-        for uniform ones, n times the node spacing by default.
+        for uniform ones, n times the node spacing by default.  An axis is
+        uniform if its spacing is constant to 0.1 %.
     field_dtype : numpy dtype or None
         Force the working field dtype.  None keeps the common input dtype
         (float32 stays float32).  Newton always works in float64.
@@ -3180,10 +3186,10 @@ def find_magnetic_nulls(
             angle to that plane is
             ``arcsin(|curlB_vec . fan_normal| / |curlB_vec|)``.  Axial current
             does not make a null spiral.  The trilinear curl has a first-order
-            error, so the angle is meaningless where ``current_ratio`` is within
-            about twice
-            ``current_ratio_err``; ``current_spine_angle_deg_fd`` is then the
-            one to use.
+            error, so the angle is meaningless where
+            ``current_ratio <= 2 * current_ratio_err``.  There
+            ``current_spine_angle_deg_fd`` can be wrong too, unless the current
+            is resolved.
             ``fan_tilt_deg``: angle between the spine and the fan normal, 0 for
             a fan perpendicular to the spine.
             ``fan_is_perpendicular``: True for potential nulls or when

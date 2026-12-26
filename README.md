@@ -26,7 +26,7 @@ Requires Python ≥ 3.10, NumPy, SciPy and Numba:
 pip install git+https://github.com/dnobrega/nullfinder-proto.git
 ```
 
-Append a tag to the address (`...nullfinder-proto.git@0.3.2`) to install a given
+Append a tag to the address (`...nullfinder-proto.git@0.3.3`) to install a given
 release, for instance in a reproducible analysis.
 
 The first call compiles the kernels (a few seconds); compiled code is cached on
@@ -77,6 +77,7 @@ on a periodic random field.
 ```python
 # Periodic in x and y, open in z
 x = y = np.linspace(0, 2 * np.pi, 16, endpoint=False)
+z = np.linspace(-1, 1, 8)
 X, Y, Z = np.meshgrid(x, y, z, indexing="ij")
 bx, by, bz = np.sin(Y + 0.2), Z, np.sin(X + 0.3)
 
